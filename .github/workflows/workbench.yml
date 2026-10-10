@@ -1,0 +1,35 @@
+name: Embedded workbench
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ['codex-rs/**', 'workbench/**', '.github/workflows/workbench.yml']
+  push:
+    paths: ['codex-rs/**', 'workbench/**', '.github/workflows/workbench.yml']
+permissions:
+  contents: read
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_TEST_INCREMENTAL: 'false'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with: {persist-credentials: false}
+      - uses: dtolnay/rust-toolchain@e081816240890017053eacbb1bdf337761dc5582 # 1.95.0
+      - run: cargo test --locked -p codex-workbench --no-default-features --lib --test contracts --test host_contracts -j 2
+        working-directory: codex-rs
+  embedded:
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with: {persist-credentials: false}
+      - uses: dtolnay/rust-toolchain@e081816240890017053eacbb1bdf337761dc5582 # 1.95.0
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with: {node-version: '22', cache: npm, cache-dependency-path: workbench/web/package-lock.json}
+      - run: npm ci && npx playwright install chromium
+        working-directory: workbench/web
+      - run: workbench/scripts/verify.sh
