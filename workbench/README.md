@@ -27,6 +27,9 @@ Responses 服务必须提供兼容 SSE 事件。Chat 可选择流式输出。
 `cd workbench/web && npm run dev`，端口为 5175，代理 Rust API 8001。
 数据保存在 `workbench/data`，启动参数 `--data`、`--workspace`、`--web`、`--port`
 可以修改这些位置。不要让两个进程共用同一个数据目录。
+构建脚本将带内核的程序发布到 `workbench/bin/debug`（或 `release`），启动脚本
+使用该副本并检查内核标志，开发测试不会覆盖正在交付的产物。可使用
+`WORKBENCH_BIN=/绝对路径/codex-workbench workbench/scripts/start.sh` 选择其他已校验的构建。
 
 ## 当前功能
 

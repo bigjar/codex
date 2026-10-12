@@ -49,6 +49,13 @@ async fn serve() -> Result<()> {
                 );
                 return Ok(());
             }
+            "--build-info" => {
+                println!(
+                    "{}",
+                    serde_json::json!({"name":"codex-workbench","version":env!("CARGO_PKG_VERSION"),"embedded":cfg!(feature="embedded")})
+                );
+                return Ok(());
+            }
             _ => anyhow::bail!("未知参数 {arg}"),
         }
     }

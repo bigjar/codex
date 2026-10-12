@@ -4,5 +4,6 @@ web/*.tsbuildinfo
 data/
 artifacts/
 dist/
+bin/
 workbench-data/
 *.sqlite*

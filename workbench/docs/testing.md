@@ -28,7 +28,11 @@ Linux 可用 `npx playwright install --with-deps chromium` 安装所需系统依
 
 Cargo 命令在 `codex-rs` 执行，npm 命令在 `workbench/web` 执行。受限磁盘或
 本地开发可设置 `CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_TEST_INCREMENTAL=false`。
-没有 embedded feature 的构建仅用于测试产品逻辑，不能运行智能体。
+没有 embedded feature 的构建仅用于测试产品逻辑；Cargo 的 `required-features`
+禁止它生成服务二进制，也不会覆盖现有的 embedded 服务。
+正式启动使用 `workbench/bin/debug/codex-workbench` 的独立副本，启动前检查
+`--build-info` 中的 `embedded` 标志。`test-launcher.sh` 验证缺失内核及旧版产物
+会在访问数据目录前被拒绝。
 
 ## 证据范围
 

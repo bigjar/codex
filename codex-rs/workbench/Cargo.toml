@@ -4,6 +4,11 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "codex-workbench"
+path = "src/main.rs"
+required-features = ["embedded"]
+
 [features]
 default = ["embedded"]
 embedded = ["dep:codex-core", "dep:codex-core-api", "dep:codex-protocol", "dep:codex-extension-api", "dep:codex-models-manager", "dep:codex-home", "dep:codex-arg0", "dep:codex-sandboxing"]
