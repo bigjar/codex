@@ -135,7 +135,7 @@ async fn handle(app: Arc<Workbench>, request: Request<Body>) -> Result<Response>
     let parts: Vec<_> = decoded.iter().map(String::as_str).collect();
     match (method.as_str(), parts.as_slice()) {
         ("GET", ["health"]) => Ok(reply(
-            json!({"status":"ok","graph":"embedded_codex","model":app.model.lock().await.public(),"execution_modes":["native","ptc"],"permissions":["read-only","workspace-write","full-access"],"memory":{"configured":true,"checkpointer":"Codex + SQLite"}}),
+            json!({"status":"ok","graph":"embedded_codex","kernel":{"embedded":cfg!(feature="embedded")},"model":app.model.lock().await.public(),"execution_modes":["native","ptc"],"permissions":["read-only","workspace-write","full-access"],"memory":{"configured":true,"checkpointer":"Codex + SQLite"}}),
         )),
         ("GET", ["model-settings"]) => Ok(reply(app.model.lock().await.public())),
         ("PUT", ["model-settings"]) => {

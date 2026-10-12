@@ -14,6 +14,22 @@ use std::sync::{
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 
+#[test]
+fn production_binary_reports_embedded_kernel_before_startup() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("untouched");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_codex-workbench"))
+        .arg("--data")
+        .arg(&data)
+        .arg("--build-info")
+        .output()?;
+    ensure!(output.status.success(), "build information failed");
+    let value: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(value["embedded"], true);
+    assert!(!data.exists());
+    Ok(())
+}
+
 struct FakeModel {
     counter: AtomicUsize,
     mode: &'static str,
