@@ -3,8 +3,13 @@
 
 mod connection_pool;
 mod execution;
+mod response;
+mod telemetry;
+
+pub(super) use telemetry::SampledScore;
 
 use super::request::PreparedRequest;
+use super::score::PendingScore;
 use connection_pool::ConnectionPool;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -92,6 +97,8 @@ pub struct LunaSamplingRequest {
     pub parent_turn_id: String,
     /// Trusted causal root of the owning turn, absent when unknown or ambiguous.
     pub root_turn_id: Option<String>,
+    /// Sampling expiry remains active until its response finishes draining.
+    pub(super) pending_score: Option<PendingScore>,
 }
 
 /// Failures returned while connecting or sampling the Luna model.
@@ -112,7 +119,7 @@ pub enum LunaSamplerError {
     /// The response exceeded the bounded output limit.
     #[error("Luna response exceeded the output limit")]
     OutputTooLarge,
-    /// A newer classification replaced this request when the pool was full.
+    /// The classification expired, lost its owning generation, or was replaced at capacity.
     #[error("Luna request was superseded by a newer classification")]
     Superseded,
     /// The supplied parent checkpoint cannot be consumed by this Luna configuration.
@@ -185,7 +192,7 @@ impl LunaSampler {
                 ResponseItemEnvelope::new(ResponseItem::AdditionalTools {
                     id: None,
                     role: "developer".to_owned(),
-                    tools: Vec::new(),
+                    tools: Arc::from([]),
                 }),
                 ResponseItemEnvelope::new(ResponseItem::from(request.instructions.clone())),
             ];
@@ -271,6 +278,14 @@ impl LunaSampler {
         &self,
         mut request: LunaSamplingRequest,
     ) -> Result<String, LunaSamplerError> {
+        if request
+            .pending_score
+            .as_ref()
+            .is_some_and(PendingScore::is_expired)
+        {
+            return Err(LunaSamplerError::Superseded);
+        }
+        let pending_score = request.pending_score.take();
         let auth_owner_generation = self.auth_owner_generation();
         if request.parent_compaction.is_some()
             && !self.supports_parent_compaction(request.parent_compaction_hash.as_deref())
@@ -286,13 +301,20 @@ impl LunaSampler {
             .into_iter()
             .map(ResponseItemEnvelope::into_item)
             .collect();
+        let admission =
+            if total_tokens > self.config.max_input_tokens.saturating_sub(/*rhs*/ 256) {
+                super::metrics::RequestAdmission::Rejected
+            } else {
+                super::metrics::RequestAdmission::Admitted
+            };
         super::metrics::record_request_tokens(
             self.config.metrics.as_deref(),
             /*existing*/ 0,
             total_tokens,
+            admission,
         );
         // Oversized classifications defer to sync with the existing failure score.
-        if total_tokens > self.config.max_input_tokens.saturating_sub(/*rhs*/ 256) {
+        if matches!(admission, super::metrics::RequestAdmission::Rejected) {
             return Err(LunaSamplerError::InputTooLarge);
         }
         let (supersede, superseded) = oneshot::channel();
@@ -317,9 +339,29 @@ impl LunaSampler {
                 scored: Arc::clone(&scored),
             });
         }
-        self.execution(&request, input, auth_owner_generation)
-            .run(execution::SamplingMode::Snapshot { superseded, scored })
-            .await
+        // The same cancellation future moves into the detached drain after an early score.
+        let mut telemetry =
+            telemetry::SamplingTelemetry::new(self.config.metrics.clone(), pending_score.clone());
+        let superseded = Box::pin(async move {
+            tokio::select! {
+                _ = superseded => {},
+                () = async {
+                    match pending_score {
+                        Some(pending) => pending.expired().await,
+                        None => std::future::pending().await,
+                    }
+                } => {},
+            }
+        });
+        let result = self
+            .execution(&request, input, auth_owner_generation)
+            .run(
+                execution::SamplingMode::Snapshot { superseded, scored },
+                &mut telemetry,
+            )
+            .await;
+        telemetry.record_result(&result);
+        result
     }
 
     pub(super) fn max_input_tokens(&self) -> usize {
@@ -330,7 +372,7 @@ impl LunaSampler {
     pub(super) async fn sample_retained(
         &self,
         prepared: PreparedRequest<'_>,
-        ready: oneshot::Sender<Result<String, LunaSamplerError>>,
+        ready: oneshot::Sender<Result<SampledScore, LunaSamplerError>>,
     ) -> Option<Vec<ResponseItemEnvelope>> {
         let auth_owner_generation = self.auth_owner_generation();
         let mut completion = execution::RetainedCompletion {
@@ -351,10 +393,20 @@ impl LunaSampler {
             .unzip();
         let mut execution = self.execution(prepared.sampling, input, auth_owner_generation);
         execution.request.include = vec!["reasoning.encrypted_content".to_owned()];
+        let mut telemetry = telemetry::SamplingTelemetry::new(
+            self.config.metrics.clone(),
+            prepared.sampling.pending_score.clone(),
+        );
         let result = execution
-            .run(execution::SamplingMode::Retained(&mut completion))
+            .run(
+                execution::SamplingMode::Retained(&mut completion),
+                &mut telemetry,
+            )
             .await;
-        execution.request.input.extend(completion.finish(result)?);
+        execution
+            .request
+            .input
+            .extend(completion.finish(result, &mut telemetry)?);
         Some(
             execution
                 .request
