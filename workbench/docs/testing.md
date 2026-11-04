@@ -1,5 +1,7 @@
 # 验证入口
 
+2026-11-04用户提问卡片：在 `workbench/web` 运行 `npm run build && node tests/user-question-card.cjs`。独立测试使用真实React组件、受控深浅主题和合成请求，验证编号/方向键选择、明确提交、原始回答内容、多题保留、自定义回答、busy/新请求重置，以及320/430px长内容滚动和底部操作可见；`SCREENSHOT_DIR`可保存截图。测试不连接模型或读取用户资料。纯前端变更无需完整Rust/Desktop回归；构建和组件测试不能替代安装包验收。
+
 ```sh
 workbench/scripts/verify.sh
 ```
