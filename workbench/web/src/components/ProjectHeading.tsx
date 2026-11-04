@@ -3,8 +3,8 @@ import { createPortal } from 'react-dom'
 import { Archive, ChevronDown, ChevronRight, Folder, FolderOpen, List, MessageCircle, MoreHorizontal, Pin, PinOff, Settings, SquarePen, X } from 'lucide-react'
 import { projectApi, type Project } from './ProjectFiles'
 
-type Props = {project: Project; count: number; sections: string[]; collapsed: boolean; selected: boolean; busy: boolean; onToggle: () => void; onNew: () => void; onRemove: () => void; onChanged: () => Promise<void>; onArchived: () => void}
-export function ProjectHeading({project, count, sections, collapsed, selected, busy, onToggle, onNew, onRemove, onChanged, onArchived}: Props) {
+type Props = {project: Project; count: number; sections: string[]; onMove?:(direction:number)=>void;collapsed: boolean; selected: boolean; busy: boolean; onToggle: () => void; onNew: () => void; onRemove: () => void; onChanged: () => Promise<void>; onArchived: () => void}
+export function ProjectHeading({project, count, sections, onMove,collapsed, selected, busy, onToggle, onNew, onRemove, onChanged, onArchived}: Props) {
   const [popup, setPopup] = useState<{kind:'info'|'menu';x:number;y:number}|null>(null)
   const [submenu, setSubmenu] = useState(false)
   const [editing, setEditing] = useState(false)
@@ -63,6 +63,7 @@ export function ProjectHeading({project, count, sections, collapsed, selected, b
       </>:<>
         <button role="menuitem" disabled={disabled} onClick={()=>void patch({pinned:!project.pinned})}>{project.pinned?<PinOff size={18}/>:<Pin size={18}/>} {project.pinned?'取消置顶':'置顶'}</button>
         <button role="menuitem" disabled={disabled} onClick={edit}><Settings size={18}/>编辑</button><div className="project-menu-divider"/>
+        {onMove?<><button role="menuitem" disabled={disabled} onClick={()=>{hide();onMove(-1)}}>上移项目</button><button role="menuitem" disabled={disabled} onClick={()=>{hide();onMove(1)}}>下移项目</button></>:null}
         <button role="menuitem" disabled={disabled} aria-expanded={submenu} onClick={()=>setSubmenu(v=>!v)}><List size={18}/>分区<ChevronRight size={16}/></button>
         {submenu?<div className="project-section-menu"><button role="menuitem" onClick={()=>section('')}>项目{!project.section?' ✓':''}</button>{sections.map(value=><button role="menuitem" key={value} onClick={()=>section(value)}>{value}{project.section===value?' ✓':''}</button>)}<label>新建分区<input maxLength={60} value={newSection} onChange={e=>setNewSection(e.target.value)}/></label><button disabled={disabled||!newSection.trim()} onClick={()=>section(newSection.trim())}>创建并移入</button></div>:null}
         <button role="menuitem" disabled={disabled||!project.available} onClick={()=>void act(()=>projectApi('/'+project.id+'/reveal',{method:'POST'}))}><FolderOpen size={18}/>在 Finder 中显示</button><div className="project-menu-divider"/>

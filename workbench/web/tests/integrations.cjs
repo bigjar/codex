@@ -5,7 +5,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 
 ;(async () => {
-  const directory = '/tmp/codex-workbench-global-scope-20261009'
+  const directory = process.env.SCREENSHOT_DIR || '/tmp/codex-workbench-global-scope-20261009'
   fs.mkdirSync(directory, {recursive: true})
   if (process.env.SCREENSHOT_PATH) fs.mkdirSync(path.dirname(process.env.SCREENSHOT_PATH), {recursive: true})
   const browser = await chromium.launch({headless: true, ...(process.env.CHROME_PATH ? {executablePath: process.env.CHROME_PATH} : {})})
@@ -54,6 +54,7 @@ const path = require('node:path')
         } else result = {installed: projectPlugins(ws), catalog, errors: []}
       } else if (pathname.startsWith('/api/integrations/plugins/')) {
         const parts = pathname.split('/'), id = decodeURIComponent(parts[4]), p = installed.find(p => p.id === id)
+        if(parts[5]==='connections') { assert.equal(parts[6],connection(p,ws).id);parts.splice(6,1);parts[5]='connection' }
         if (parts[5] === 'connection') {
           const c = connection(p, ws)
           if (parts[6] === 'test') {c.connected = true; c.error = ''; c.tools = [{name: 'lookup', description: '查询条目', policy: 'approval'}]}
@@ -66,7 +67,7 @@ const path = require('node:path')
         if (method === 'POST') {
           const p = {id: 'skill-weekly', name: 'weekly-report', description: '生成周报', version: '1.0.0', connector: false, kind: 'skill', source: 'skill-import', skills: [{name: 'instructions', description: '生成周报', content: data.content}]}
           installed.push(p); globalStates[p.id] = {enabled: true}; result = {id: p.id + '.instructions'}
-        } else result = {skills: projectSkills(ws, context), errors: []}
+        } else result = {skills: projectSkills(ws, context), errors: [{path: 'skills/invalid/SKILL.md', error: 'missing field description'}]}
       } else if (pathname.startsWith('/api/integrations/skills/')) {
         const id = decodeURIComponent(pathname.split('/')[4]), skill = projectSkills(ws, context).find(s => s.id === id)
         if (method === 'GET') result = {content: skill.source === 'local' ? '# Audit\n读取事实后审查。' : '# 技能流程\n按照来源和证据完成任务。'}
@@ -77,8 +78,11 @@ const path = require('node:path')
     })
     const open = async name => {
       await page.locator('.navigation-rail').waitFor()
-      await page.getByRole('navigation', {name: '扩展管理'}).getByRole('button', {name, exact: true}).click()
+      await page.getByRole('navigation', {name: '扩展管理'}).getByRole('button', {name:'插件', exact: true}).click()
+      if(await page.getByRole('button',{name:'显示侧边栏',exact:true}).count())await page.getByRole('button',{name:'显示侧边栏',exact:true}).click()
+      await page.locator('.sidebar').getByRole('navigation',{name:'自定义',exact:true}).getByRole('button',{name,exact:true}).click()
       await page.locator('.integrations-page h1').waitFor()
+      if(name==='技能') await page.getByRole('tab',{name:/已安装/}).click()
     }
     const card = name => page.locator('.integration-card').filter({has: page.getByRole('heading', {name, exact: true})})
     const dialog = page.getByRole('dialog')
@@ -116,6 +120,7 @@ const path = require('node:path')
     await dialog.getByRole('alert').waitFor()
     await page.keyboard.press('Escape')
     await open('技能')
+    await page.getByText('skills/invalid/SKILL.md：missing field description', {exact: true}).waitFor()
     await card('audit').getByRole('button', {name: '查看技能'}).click()
     await dialog.locator('pre').getByText('读取事实后审查。', {exact: false}).waitFor()
     await page.keyboard.press('Escape')
@@ -189,7 +194,7 @@ const path = require('node:path')
     await card('weekly-report').getByRole('button', {name: '移除', exact: true}).click()
     await card('weekly-report').waitFor({state: 'detached'})
     await page.setViewportSize({width: 390, height: 844})
-    await page.getByRole('navigation', {name: '任务管理'}).getByRole('button', {name: '定时任务'}).waitFor()
+    await page.getByRole('navigation', {name: '任务管理'}).getByRole('button', {name: '任务',exact:true}).waitFor()
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 2), false)
     await page.screenshot({path: directory + '/skills-mobile.png', fullPage: true})
     await page.getByRole('button', {name: '返回对话'}).click()

@@ -1,0 +1,5 @@
+/* P3 static REA: inline composer candidate surface, top placement and 8px gap.
+   The 400px width belongs to the selected dialog, not this anchored menu. */
+.composer-slash-menu{position:absolute;left:0;right:0;bottom:calc(100% + 8px);z-index:30;max-height:320px;padding:4px;overflow-y:auto;border:1px solid var(--line);border-radius:16px;background:var(--panel);box-shadow:0 8px 28px #0003}
+.composer-slash-menu button{display:flex;align-items:center;gap:10px;width:100%;min-height:36px;padding:8px 12px;border:0;border-radius:10px;background:transparent;color:var(--text);text-align:left;font-size:13px}
+.composer-slash-menu button:hover,.composer-slash-menu button[aria-current=true]{background:#ffffff14}

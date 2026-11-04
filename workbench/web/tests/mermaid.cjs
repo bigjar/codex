@@ -1,3 +1,4 @@
+const draftFixture=require('./draft-fixture.cjs')()
 const { chromium } = require('playwright')
 const assert = require('node:assert/strict')
 const content = [
@@ -5,6 +6,7 @@ const content = [
  '```mermaid', 'sequenceDiagram', ' Alice->>Bob: Hello', '```',
  '```mermaid', 'flowchart LR', ' A[unfinished', '```',
  '```mermaid', 'flowchart LR', ' X[Safe] --> Y[End]', ' click X "javascript:alert(1)"', '```',
+ '```mermaid', 'flowchart LR', ' Math["$$\\frac{1}{2}+x^2$$"] --> Result["数学标签"]', '```',
  '```go', 'fmt.Println("unchanged")', '```',
 ].join('\n')
 ;(async () => {
@@ -26,6 +28,8 @@ const content = [
       }
     })
     await page.route('**/api/**', async route=>{
+ if(await draftFixture(route))return
+
       const url=new URL(route.request().url()); let data={}
       if(url.pathname==='/api/threads') data={threads:[{id:'markdown-fixture',title:'Markdown 渲染验收',workspace_id:'default'}]}
       else if(url.pathname==='/api/threads/markdown-fixture') data={thread:{id:'markdown-fixture',title:'Markdown 渲染验收'},messages:[{id:1,role:'assistant',content}],memory:{summary_count:0},run_options:{workspace_id:'default',isolation:'shared',review:false,acceptance:[]}}
@@ -41,9 +45,9 @@ const content = [
     await page.goto(process.env.TEST_BASE_URL || 'http://127.0.0.1:5174/',{waitUntil:'networkidle'})
     const history=page.locator('.assistant-message--history .markdown-message')
     const images=history.locator('.mermaid-preview img')
-    await images.nth(2).waitFor()
-    assert.equal(await history.locator('.mermaid-diagram').count(),4)
-    assert.equal(await images.count(),3)
+    await images.nth(3).waitFor()
+    assert.equal(await history.locator('.mermaid-diagram').count(),5)
+    assert.equal(await images.count(),4)
     for (const img of await images.all()) {
       await img.evaluate(el=>el.decode())
       assert.ok(await img.evaluate(el=>el.naturalWidth>0 && el.naturalHeight>0))
@@ -52,6 +56,10 @@ const content = [
       assert.equal(await page.evaluate(xml=>new DOMParser().parseFromString(xml,'image/svg+xml').querySelector('parsererror')?.textContent ?? null,svg),null)
       assert.doesNotMatch(svg,/<script|javascript:/i)
     }
+    const mathSvg=decodeURIComponent((await history.locator('.mermaid-diagram').nth(4).locator('img').getAttribute('src')).split(',').slice(1).join(','))
+    assert.match(mathSvg,/<math(?:\s|>)/)
+    assert.match(mathSvg,/<mfrac(?:\s|>)/)
+    assert.match(mathSvg,/<msup(?:\s|>)/)
     assert.match(await history.locator('.mermaid-diagram').nth(2).innerText(),/暂无法渲染/)
     await history.locator('.mermaid-diagram details > summary').first().click()
     assert.match(await history.locator('.mermaid-diagram details pre').first().innerText(),/第二行/)
@@ -72,6 +80,6 @@ const content = [
     await page.screenshot({path:'/tmp/codex-workbench-mermaid-mobile.png'})
     await images.first().dispatchEvent('error')
     assert.match(await history.locator('.mermaid-diagram').first().innerText(),/暂无法渲染/)
-    console.log('PASS: flowchart, sequence, multiple diagrams, invalid fallback, source, safe links, streaming repair and mobile')
+    console.log('PASS: flowchart, sequence, KaTeX fraction/exponent MathML, decoded SVG images, invalid fallback, source, safe links, streaming repair and mobile')
   } finally {await browser.close()}
 })().catch(error=>{console.error(error);process.exitCode=1})

@@ -13,8 +13,99 @@ fn fixture() -> Result<(tempfile::TempDir, Arc<Workbench>)> {
     let t = tempfile::tempdir()?;
     let root = t.path().join("project");
     std::fs::create_dir(&root)?;
+    #[cfg(feature = "app-server")]
+    let app = Workbench::open_with_app_server(
+        t.path().join("data"),
+        root,
+        env!("CARGO_BIN_EXE_codex-workbench").into(),
+    )?;
+    #[cfg(not(feature = "app-server"))]
     let app = Workbench::open(t.path().join("data"), root)?;
     Ok((t, app))
+}
+#[tokio::test]
+async fn reviewed_run_root_changes_are_rejected_before_a_run_or_provider_request() -> Result<()> {
+    let (temp, app) = fixture()?;
+    *app.model.lock().await = codex_workbench::config::ModelSettings::default().updated(
+        json!({"provider":"fixture","model":"fixture","base_url":"http://127.0.0.1:9/v1"}),
+    )?;
+    app.store.put(
+        "thread",
+        "reviewed-voice",
+        json!({"id":"reviewed-voice","workspace_id":"default","isolation":"shared"}),
+    )?;
+    let reviewed = app.default_workspace.to_string_lossy().into_owned();
+    let moved = temp.path().join("changed-project");
+    std::fs::create_dir(&moved)?;
+    let mut project = app.store.entity("project", "default")?.unwrap();
+    project["path"] = json!(moved);
+    app.store.put("project", "default", project)?;
+    let request = serde_json::from_value(
+        json!({"prompt":"reviewed voice","thread_id":"reviewed-voice","workspace_id":"default","permission_mode":"read-only","expected_workspace":reviewed}),
+    )?;
+    let error = app.start_run(request, None).await.unwrap_err();
+    assert!(error.to_string().contains("审核时不一致"), "{error}");
+    assert!(app.store.runs(None)?.is_empty());
+    let historical = serde_json::from_value(
+        json!({"prompt":"old reviewed input","thread_id":"reviewed-voice","workspace_id":"default","expected_workspace":reviewed}),
+    )?;
+    let rid = app.store.create_run(&historical, None)?;
+    app.store.finish(&rid, "completed", "saved evidence")?;
+    let response = codex_workbench::api::router(app.clone(), "missing".into())
+        .oneshot(
+            Request::builder()
+                .uri("/api/threads/reviewed-voice")
+                .header("host", "127.0.0.1:8123")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert!(response.status().is_success());
+    let detail: Value = serde_json::from_slice(&to_bytes(response.into_body(), 200000).await?)?;
+    assert!(detail["run_options"].get("expected_workspace").is_none());
+    assert_eq!(
+        app.store.run(&rid)?["request"]["expected_workspace"],
+        reviewed
+    );
+    Ok(())
+}
+#[tokio::test]
+async fn persistent_computer_access_is_scoped_to_the_host_and_revocable() -> Result<()> {
+    let (_temp, app) = fixture()?;
+    for (id, project, role) in [
+        ("a", "default", Value::Null),
+        ("b", "default", Value::Null),
+        ("child", "default", json!("research")),
+    ] {
+        app.store.put(
+            "thread",
+            id,
+            json!({"id":id,"workspace_id":project,"role":role,"archived":false}),
+        )?;
+    }
+    let router = codex_workbench::api::router(app.clone(), "missing".into());
+    let post = |thread: &str, body: Value| {
+        Request::builder()
+            .method("POST")
+            .uri(format!("/api/computer/{thread}/allow"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+    };
+    for (thread, project, scope) in [
+        ("a", "other", "always"),
+        ("child", "default", "always"),
+        ("a", "default", "all"),
+    ] {
+        assert!(!router.clone().oneshot(post(thread,json!({"workspace_id":project,"app_id":"fixture.app","scope":scope,"enabled":true}))?).await?.status().is_success());
+    }
+    assert!(app.store.entities("computer_app_grant")?.is_empty());
+    assert!(router.clone().oneshot(post("a",json!({"workspace_id":"default","app_id":"fixture.app","scope":"always","enabled":true}))?).await?.status().is_success());
+    assert!(app.computer.has_access("b", "fixture.app").await);
+    let restarted = Workbench::open(app.data.clone(), app.default_workspace.clone())?;
+    assert!(restarted.computer.has_access("b", "fixture.app").await);
+    assert!(router.oneshot(post("b",json!({"workspace_id":"default","app_id":"fixture.app","scope":"always","enabled":false}))?).await?.status().is_success());
+    assert!(!app.computer.has_access("a", "fixture.app").await);
+    assert!(app.store.entities("computer_app_grant")?.is_empty());
+    Ok(())
 }
 #[tokio::test]
 async fn foreign_origins_cannot_control_the_local_agent() -> Result<()> {
@@ -36,7 +127,123 @@ async fn foreign_origins_cannot_control_the_local_agent() -> Result<()> {
     assert!(!app.model.lock().await.configured());
     Ok(())
 }
-#[cfg(not(feature = "embedded"))]
+#[tokio::test]
+async fn desktop_api_requires_its_private_header_and_keeps_origin_checks() -> Result<()> {
+    let (_t, app) = fixture()?;
+    *app.runtime.address.lock().await = "127.0.0.1:8123".into();
+    let token = "desktop-test-private-token-not-a-real-credential";
+    app.desktop_token.set(token.into()).unwrap();
+    let router = codex_workbench::api::router(app, std::path::PathBuf::from("missing"));
+    for (provided, origin, status) in [
+        ("", None, 403),
+        ("wrong", None, 403),
+        (token, None, 200),
+        (token, Some("https://foreign.example"), 403),
+    ] {
+        let mut request = Request::builder()
+            .uri("/api/health")
+            .header("host", "127.0.0.1:8123")
+            .header("x-workbench-desktop-token", provided);
+        if let Some(origin) = origin {
+            request = request.header("origin", origin);
+        }
+        let response = router.clone().oneshot(request.body(Body::empty())?).await?;
+        assert_eq!(response.status().as_u16(), status);
+        assert!(
+            !String::from_utf8_lossy(&to_bytes(response.into_body(), 1_000_000).await?)
+                .contains(token)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn browser_panel_binds_project_and_rejects_input_during_a_model_run() -> Result<()> {
+    let (_t, app) = fixture()?;
+    *app.runtime.address.lock().await = "127.0.0.1:8123".into();
+    app.store.put(
+        "thread",
+        "browser-api",
+        json!({"id":"browser-api","workspace_id":"default"}),
+    )?;
+    app.store.put(
+        "thread",
+        "browser-child",
+        json!({"id":"browser-child","workspace_id":"default","role":"research"}),
+    )?;
+    let router = codex_workbench::api::router(app.clone(), std::path::PathBuf::from("missing"));
+    for (path, status) in [
+        ("/api/browser/browser-api?workspace_id=default", 200),
+        ("/api/browser/browser-api?workspace_id=wrong", 400),
+        ("/api/browser/browser-child?workspace_id=default", 400),
+        ("/api/browser/missing?workspace_id=default", 404),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("host", "127.0.0.1:8123")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status().as_u16(), status);
+        if status == 200 {
+            let payload: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await?)?;
+            assert_eq!(payload["result"]["open"], false);
+        }
+    }
+    let request = serde_json::from_value(json!({"prompt":"fixture","thread_id":"browser-api"}))?;
+    let rid = app.store.create_run(&request, None)?;
+    let input = json!({"workspace_id":"default","input_id":"human-input","action":"navigate","url":"https://example.com"});
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/browser/browser-api/input")
+                .header("host", "127.0.0.1:8123")
+                .header("content-type", "application/json")
+                .body(Body::from(input.to_string()))?,
+        )
+        .await?;
+    assert_eq!(response.status().as_u16(), 409);
+    assert!(app.store.entities("browser_input")?.is_empty());
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/browser/browser-api/input")
+                .header("host", "127.0.0.1:8123")
+                .header("origin", "https://foreign.example")
+                .body(Body::from(input.to_string()))?,
+        )
+        .await?;
+    assert_eq!(response.status().as_u16(), 403);
+    app.store.finalize(
+        &rid,
+        "completed",
+        "fixture",
+        json!({"thread_id":"browser-api"}),
+    )?;
+    let unknown_id = codex_workbench::types::sha(b"browser-api:human-input");
+    app.store
+        .put("browser_input", &unknown_id, json!({"status":"unknown"}))?;
+    let response = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/browser/browser-api/input")
+                .header("host", "127.0.0.1:8123")
+                .body(Body::from(input.to_string()))?,
+        )
+        .await?;
+    assert_eq!(response.status().as_u16(), 400);
+    Ok(())
+}
+#[cfg(not(feature = "app-server"))]
 #[tokio::test]
 async fn ordinary_followups_retain_unknown_effects_from_the_latest_unfinished_run() -> Result<()> {
     let (_t, app) = fixture()?;
@@ -90,6 +297,101 @@ async fn api(app: Arc<Workbench>, method: &str, path: &str, body: Value) -> Resu
         status,
         serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await?)?,
     ))
+}
+
+#[cfg(feature = "app-server")]
+#[tokio::test]
+async fn official_plugin_reconcile_configure_and_uninstall_preserve_legacy_identity_and_overrides()
+-> Result<()> {
+    let (_temp, app) = fixture()?;
+    let mut legacy = codex_workbench::plugins::prepare_manifest(
+        json!({"id":"legacy-fixture","name":"Legacy fixture","description":"retained","version":"1.0.0","skills":[{"name":"review","content":"original legacy body"}]}),
+        &app.data,
+    )?;
+    legacy["global_enabled"] = json!(false);
+    legacy["overrides"] = json!({"default":false});
+    app.store.put("plugin", "legacy-fixture", legacy.clone())?;
+    let (status, result) = api(
+        app.clone(),
+        "POST",
+        "/api/integrations/reconcile",
+        json!({}),
+    )
+    .await?;
+    assert_eq!(status, 200, "{result}");
+    let mut migrated = app.store.entity("plugin", "legacy-fixture")?.unwrap();
+    let native = migrated.as_object_mut().unwrap().remove("native").unwrap();
+    assert_eq!(legacy, migrated);
+    let config: toml::Value = toml::from_str(&std::fs::read_to_string(
+        app.data.join("native-integrations/plugins/config.toml"),
+    )?)?;
+    assert_eq!(
+        config["plugins"][native["plugin_id"].as_str().unwrap()]["enabled"].as_bool(),
+        Some(false)
+    );
+    let operations = app.store.entities("integration_operation")?.len();
+    let (status, repeated) = api(
+        app.clone(),
+        "POST",
+        "/api/integrations/reconcile",
+        json!({}),
+    )
+    .await?;
+    assert_eq!(status, 200);
+    assert!(repeated["migrated"].as_array().unwrap().is_empty());
+    assert_eq!(
+        operations,
+        app.store.entities("integration_operation")?.len()
+    );
+    let (status, result) = api(
+        app.clone(),
+        "DELETE",
+        "/api/integrations/plugins/legacy-fixture",
+        json!({}),
+    )
+    .await?;
+    assert_eq!(status, 200, "{result}");
+    assert!(app.store.entity("plugin", "legacy-fixture")?.is_none());
+    assert!(
+        app.store
+            .entities("integration_operation")?
+            .iter()
+            .any(|operation| operation["action"] == "uninstall"
+                && operation["status"] == "completed")
+    );
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "app-server"))]
+#[tokio::test]
+async fn native_plugin_projection_rejects_redirected_sources_and_retains_unknown_receipt()
+-> Result<()> {
+    let (temp, app) = fixture()?;
+    let home = app.data.join("native-integrations/plugins");
+    std::fs::create_dir_all(&home)?;
+    let foreign = temp.path().join("foreign");
+    std::fs::create_dir(&foreign)?;
+    std::os::unix::fs::symlink(&foreign, home.join("sources"))?;
+    for _ in 0..2 {
+        let (status, _) = api(
+            app.clone(),
+            "POST",
+            "/api/integrations/plugins",
+            json!({"catalog_id":"code-review"}),
+        )
+        .await?;
+        assert_eq!(status, 400);
+        assert_eq!(std::fs::read_dir(&foreign)?.count(), 0);
+    }
+    assert!(app.store.entity("plugin", "code-review")?.is_none());
+    assert_eq!(app.store.entities("integration_operation")?.len(), 1);
+    assert_eq!(
+        app.store
+            .entity("integration_lock", "plugin:code-review")?
+            .unwrap()["status"],
+        "unknown"
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -204,6 +506,22 @@ async fn profile_mutations_reject_credential_fields_and_busy_runs() -> Result<()
         .0,
         200
     );
+    assert_eq!(
+        api(
+            app.clone(),
+            "PUT",
+            "/api/runtime/profiles",
+            json!({"research":{"model":"legacy-child"}})
+        )
+        .await?
+        .0,
+        400
+    );
+    let options = api(app.clone(), "GET", "/api/runtime/options", Value::Null)
+        .await?
+        .1;
+    assert!(options["models"]["roles"].get("research").is_none());
+    assert!(options["models"]["roles"].get("main").is_some());
     let request = serde_json::from_value(json!({"prompt":"x","thread_id":"busy"}))?;
     app.store.create_run(&request, None)?;
     assert_eq!(
@@ -379,6 +697,75 @@ async fn worktree_apply_moves_reviewed_new_files_without_touching_the_real_index
         worktrees::git(source, &["diff", "--cached"], None)
             .await?
             .is_empty()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_internal_gateway_allows_bounded_image_history_payloads() -> Result<()> {
+    let (_temp, app) = fixture()?;
+    let router = codex_workbench::api::router(app, std::path::PathBuf::from("missing"));
+    for (path, size, expected) in [
+        ("/gateway/missing/responses", 9_000_000, 400),
+        ("/gateway/missing/responses", 32_000_100, 413),
+        ("/api/model-settings", 9_000_000, 400),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(
+                        "{{\"payload\":\"{}\"}}",
+                        "x".repeat(size)
+                    )))?,
+            )
+            .await?;
+        assert_eq!(response.status().as_u16(), expected, "{path}");
+        if path.starts_with("/api/") {
+            let body = to_bytes(response.into_body(), 10000).await?;
+            assert!(String::from_utf8_lossy(&body).contains("length limit"));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn settings_deep_links_reload_the_application_without_shadowing_api() -> Result<()> {
+    let (temp, app) = fixture()?;
+    let web = temp.path().join("web");
+    std::fs::create_dir(&web)?;
+    std::fs::write(
+        web.join("index.html"),
+        "<!doctype html><title>NEXUS settings fixture</title>",
+    )?;
+    let router = codex_workbench::api::router(app, web);
+    for path in [
+        "/settings",
+        "/settings/general-settings",
+        "/settings/personalization",
+    ] {
+        let response = router
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), 200, "{path}");
+        let body = to_bytes(response.into_body(), 1024).await?;
+        assert!(std::str::from_utf8(&body)?.contains("NEXUS settings fixture"));
+    }
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/missing-settings-fixture")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), 404);
+    assert!(
+        !std::str::from_utf8(&to_bytes(response.into_body(), 1024).await?)?
+            .contains("NEXUS settings fixture")
     );
     Ok(())
 }

@@ -346,24 +346,26 @@ impl MessageProcessor {
                 codex_core::CodexAppsToolsCache::default(),
                 session_source,
                 environment_manager,
-                thread_extensions(
-                    config.as_ref(),
-                    ThreadExtensionDependencies {
-                        sample_responses: Arc::clone(&sample_responses),
-                        event_sink: Arc::clone(&extension_event_sink),
-                        auth_manager: auth_manager.clone(),
-                        state_db: state_db.clone(),
-                        analytics_events_client: analytics_events_client.clone(),
-                        thread_manager: thread_manager.clone(),
-                        goal_service: Arc::clone(&goal_service),
-                        environment_manager: Arc::clone(&environment_manager_for_extensions),
-                        executor_skill_provider: Arc::clone(&executor_skill_provider),
-                        git_attribution_base_url: config.chatgpt_base_url.clone(),
-                        http_client_factory: config.http_client_factory(),
-                        queue_service: queue_service.clone(),
-                        turn_start_admission: Some(Arc::clone(&turn_start_admission)),
-                    },
-                ),
+                crate::host_runtime::extensions_or_else(|| {
+                    thread_extensions(
+                        config.as_ref(),
+                        ThreadExtensionDependencies {
+                            sample_responses: Arc::clone(&sample_responses),
+                            event_sink: Arc::clone(&extension_event_sink),
+                            auth_manager: auth_manager.clone(),
+                            state_db: state_db.clone(),
+                            analytics_events_client: analytics_events_client.clone(),
+                            thread_manager: thread_manager.clone(),
+                            goal_service: Arc::clone(&goal_service),
+                            environment_manager: Arc::clone(&environment_manager_for_extensions),
+                            executor_skill_provider: Arc::clone(&executor_skill_provider),
+                            git_attribution_base_url: config.chatgpt_base_url.clone(),
+                            http_client_factory: config.http_client_factory(),
+                            queue_service: queue_service.clone(),
+                            turn_start_admission: Some(Arc::clone(&turn_start_admission)),
+                        },
+                    )
+                }),
                 Arc::new(CodexHomeUserInstructionsProvider::new(
                     config.codex_home.clone(),
                 )),
@@ -382,11 +384,13 @@ impl MessageProcessor {
                     time_provider
                 }),
             );
+            let manager = crate::host_runtime::configure(manager);
             match code_mode_session_provider {
                 Some(provider) => manager.with_code_mode_session_provider(provider),
                 None => manager,
             }
         });
+        crate::host_runtime::bind_manager(&thread_manager);
         let model_catalog = Arc::new(crate::model_catalog::ModelCatalog::new(
             config_manager.clone(),
             startup_cwd,

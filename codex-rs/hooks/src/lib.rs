@@ -87,6 +87,7 @@ pub use mcp::HookMcpOutput;
 pub use registry::HookListOutcome;
 pub use registry::Hooks;
 pub use registry::HooksConfig;
+pub use registry::HostedHooks;
 pub use registry::list_hooks;
 pub use schema::write_schema_fixtures;
 pub use types::Hook;

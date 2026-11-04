@@ -12,9 +12,12 @@ printf 'Pinned upstream: %s\nLatest upstream: %s\n' "$baseline" "$next"
 if [[ "$mode" == status || "$baseline" == "$next" ]]; then exit 0; fi
 [[ -n $(git branch --show-current) ]] || { echo "Select your product branch first." >&2; exit 1; }
 if [[ -n $(git status --porcelain) ]]; then echo "Commit or stash local work before merging upstream." >&2; exit 1; fi
-git diff --exit-code "$baseline" -- codex-rs ':!codex-rs/workbench' ':!codex-rs/Cargo.toml' ':!codex-rs/Cargo.lock'
+"$repo/workbench/scripts/check-upstream.sh"
 git merge --no-ff --no-commit upstream/main
 printf '%s\n' "$next" > workbench/upstream.lock
+# Re-check exact reviewed patches, including code-mode V1 timing roundtrip,
+# before an expensive build; changed upstream wire schemas require review.
+"$repo/workbench/scripts/check-upstream.sh"
 export CARGO_NET_GIT_FETCH_WITH_CLI=true CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_INCREMENTAL=false
 (cd codex-rs && cargo check -p codex-workbench -j "${WB_BUILD_JOBS:-2}")
 workbench/scripts/verify.sh

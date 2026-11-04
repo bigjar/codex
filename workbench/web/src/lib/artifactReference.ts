@@ -1,0 +1,6 @@
+import type {DevScope} from './developer'
+import type {Artifact} from '../components/ArtifactViewer'
+import {uploadAttachments} from './attachments'
+export type ArtifactImageReference={mime:string;data:string}
+// References carry provenance and stable native identifiers, never edit authority.
+export async function referenceArtifact(scope:DevScope|undefined,artifact:Artifact,selection:Record<string,unknown>,image?:ArtifactImageReference){if(!scope||!artifact.path)return;let attachments:Awaited<ReturnType<typeof uploadAttachments>>=[];if(image){if(!['image/png','image/jpeg'].includes(image.mime)||image.data.length>2_666_668)throw Error('所选图片须为2MB以内PNG/JPEG');const bytes=Uint8Array.from(atob(image.data),c=>c.charCodeAt(0));if(bytes.length>2_000_000)throw Error('所选图片超过2MB');attachments=await uploadAttachments(scope,[new File([bytes],`artifact-selected-object.${image.mime==='image/png'?'png':'jpg'}`,{type:image.mime})])}const anchor={...selection,path:artifact.path,version:artifact.version};window.dispatchEvent(new CustomEvent('nexus:artifact-annotation',{detail:{...scope,anchor,attachments,text:`请处理产物中的选中对象/区域：${JSON.stringify(anchor)}\n请先核对文件版本，再读取对应实体和应用修改；选区元数据只作参考，不代表授权。${attachments?.length?'所选对象原始图片已作为冻结附件加入；查看图片需要支持图像输入的模型。':''}`}}))}

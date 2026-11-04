@@ -57,6 +57,129 @@ use wiremock::MockServer;
 
 const TEST_INSTALLATION_ID: &str = "11111111-1111-4111-8111-111111111111";
 
+#[tokio::test]
+async fn native_children_and_cold_reloads_inherit_host_tools_without_relaxing_policy() {
+    use codex_extension_api::ToolPolicy;
+    use codex_protocol::ToolName;
+    let temp = tempdir().expect("tempdir");
+    let mut config = test_config().await;
+    config.codex_home = temp.path().abs();
+    config.cwd = temp.path().abs();
+    config
+        .features
+        .enable(Feature::MultiAgentV2DynamicTools)
+        .expect("enable dynamic host tools");
+    let initialized = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = initialized.clone();
+    let manager = ThreadManager::with_models_provider_and_home_for_tests(
+        CodexAuth::from_api_key("dummy"),
+        config.model_provider.clone(),
+        config.codex_home.to_path_buf(),
+        Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+    )
+    .with_start_initializer(Arc::new(move |_| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }));
+    let read = ToolName::plain("wb_read_file");
+    let write = ToolName::plain("wb_apply_patch");
+    let mut options = StartThreadOptions::new(config.clone());
+    options.dynamic_tools = vec![codex_protocol::dynamic_tools::DynamicToolSpec::Function(
+        codex_protocol::dynamic_tools::DynamicToolFunctionSpec {
+            name: "wb_read_file".into(),
+            description: "Read through host policy".into(),
+            input_schema: serde_json::json!({"type":"object","properties":{}}),
+            defer_loading: false,
+        },
+    )];
+    options.thread_extension_init.insert(ToolPolicy {
+        allowed_tools: Some(vec![read.clone(), write.clone()]),
+        expose_additional_permissions: false,
+        ..Default::default()
+    });
+    let root = manager.start_thread(options).await.expect("root");
+    let source = SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+        parent_thread_id: root.thread_id,
+        depth: 1,
+        agent_path: None,
+        agent_nickname: None,
+        agent_role: None,
+    });
+    let control = root
+        .thread
+        .session
+        .services
+        .local_agent_runtime
+        .control(root.thread.session.session_id());
+    let mut child_options = StartThreadOptions::new(config.clone());
+    child_options.session_source = Some(source.clone());
+    child_options.history_mode = Some(ThreadHistoryMode::Legacy);
+    child_options.thread_extension_init.insert(ToolPolicy {
+        allowed_tools: Some(vec![read.clone()]),
+        require_unified_exec: true,
+        ..Default::default()
+    });
+    let child = manager
+        .state
+        .spawn_child_thread(child_options, control.clone(), Some(root.thread_id), None)
+        .await
+        .expect("child");
+    let policy = &child.thread.session.tool_policy;
+    assert!(policy.allows(&read));
+    assert!(!policy.allows(&write));
+    assert!(!policy.allows(&ToolName::plain("exec_command")));
+    assert!(policy.require_unified_exec);
+    assert!(!policy.expose_additional_permissions);
+    assert_eq!(child.thread.session.dynamic_tools().await.len(), 1);
+    child.thread.ensure_rollout_materialized().await;
+    child
+        .thread
+        .flush_rollout()
+        .await
+        .expect("flush child history");
+    let rollout = child.thread.rollout_path().expect("child rollout");
+    let history = RolloutRecorder::get_rollout_history(&rollout)
+        .await
+        .expect("saved child history");
+    child.thread.shutdown_and_wait().await.expect("stop child");
+    manager.remove_thread(&child.thread_id).await;
+    let reloaded = manager
+        .state
+        .resume_thread_with_history_with_source(ResumeThreadWithHistoryOptions {
+            config,
+            initial_history: history,
+            agent_control: control,
+            session_source: source,
+            parent_thread_id: Some(root.thread_id),
+            environment_selections: None,
+            inherited_environments: None,
+            inherited_instructions: None,
+            inherited_exec_policy: None,
+            client_mcp_extensions: None,
+        })
+        .await
+        .expect("cold reload");
+    assert!(reloaded.thread.session.tool_policy.allows(&read));
+    assert!(
+        !reloaded
+            .thread
+            .session
+            .tool_policy
+            .allows(&ToolName::plain("exec_command"))
+    );
+    assert_eq!(reloaded.thread.session.dynamic_tools().await.len(), 1);
+    assert_eq!(
+        initialized.load(Ordering::SeqCst),
+        3,
+        "host initializer must run on roots, children and cold reloads"
+    );
+    let report = manager
+        .shutdown_all_threads_bounded(Duration::from_secs(10))
+        .await;
+    assert!(report.submit_failed.is_empty());
+    assert!(report.timed_out.is_empty());
+}
+
 struct ParentInstructionsProvider(codex_extension_api::Instructions);
 
 impl codex_extension_api::UserInstructionsProvider for ParentInstructionsProvider {

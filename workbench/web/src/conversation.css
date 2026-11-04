@@ -1,0 +1,94 @@
+/* Conversation measurements come from the verified shipped desktop members;
+   reference/style-audit.md records their scope. Theme/custom colors stay
+   host-owned. These are not measurements of an observed original runtime. */
+.conversation-content {
+  --chat-secondary:#cdcdcd;
+  --chat-muted:#afafaf;
+  --chat-line:rgb(255 255 255 / 15%);
+  --chat-surface:color-mix(in srgb,var(--text) 3%,var(--bg));
+  width:min(768px,calc(100% - 64px));
+  color:var(--text);
+  font-size:14px;
+  font-weight:430;
+  line-height:1.625;
+}
+.user-message {display:flex;flex-direction:column;align-items:flex-end;min-width:0;padding:0;margin:0 0 28px;border:0;}
+.user-message-bubble {position:relative;max-width:70%;min-width:0;padding:10px 16px;border-radius:22px;corner-shape:superellipse(1.5);overflow:hidden;background:#173e76;color:#f6fafe;white-space:pre-wrap;overflow-wrap:break-word;text-align:start;}
+.workspace-body:not(.workspace-body--new) > .composer-wrap {width:min(768px,calc(100% - 64px));}
+.workspace-panels--browser .workspace-body:not(.workspace-body--new) > .composer-wrap {width:calc(100% - 32px);}
+.user-message > .attachment-list {max-width:70%;}
+.assistant-message {padding:0 0 28px;min-width:0;}
+.conversation-segments,.conversation-process,.conversation-final {gap:16px;}
+.conversation-segment > .result-text {margin:0;color:var(--text);font-size:inherit;line-height:inherit;}
+.conversation-segment--answer:not(:first-child) {margin-top:0;}
+.conversation-content .markdown-message p {margin:0 0 14px;}
+.conversation-process .markdown-message p {margin:0;}
+.conversation-process .markdown-message p + p {margin-top:4px;}
+.conversation-process .markdown-message :is(h1,h2,h3,h4,h5,h6) {margin-top:8px;margin-bottom:4px;}
+.conversation-content .markdown-message > :last-child {margin-bottom:0;}
+.conversation-content .markdown-message pre,.conversation-content .run-detail-step pre,.conversation-content .operation-details pre {background:var(--chat-surface);border-color:var(--chat-line);color:var(--text);font-size:13px;line-height:1.6;}
+.conversation-content .markdown-message code {background:color-mix(in srgb,var(--text) 7%,transparent);}
+.conversation-content .markdown-message pre code {background:none;}
+.conversation-content .markdown-message a {color:var(--accent);}
+.conversation-content .markdown-message blockquote {color:var(--chat-secondary);}
+
+.conversation-content .message-actions {display:flex;align-items:center;gap:4px;min-height:28px;margin-top:8px;color:var(--chat-muted);font-size:12px;position:relative;}
+.conversation-content .message-actions button {display:grid;place-items:center;width:28px;height:28px;border:0;border-radius:6px;padding:5px;background:none;color:inherit;cursor:pointer;}
+.conversation-content .message-actions button svg {flex:none;stroke-width:1.6;}
+.conversation-content .message-actions button:hover:not(:disabled) {background:color-mix(in srgb,var(--text) 7%,transparent);color:var(--text);}
+.conversation-content .message-actions button:disabled {opacity:.35;cursor:default;}
+.conversation-content .message-actions time {margin-right:4px;font-variant-numeric:tabular-nums;}
+.conversation-content .message-actions--user {gap:2px;margin:4px 4px 0;opacity:0;transition:opacity 150ms ease;}
+.user-message:hover .message-actions--user,.user-message:focus-within .message-actions--user,.message-actions--user:has([role=status]),.message-actions--user:has([role=alert]) {opacity:1;}
+.message-action-feedback {font-size:12px;white-space:normal;max-width:210px;}
+.message-action-feedback[role=alert] {color:var(--chat-muted);}
+
+.run-details {position:relative;}
+.run-details > summary {width:fit-content;max-width:100%;gap:4px;padding:0 0 5px;font-size:14px;line-height:22.75px;border:0;color:var(--chat-muted);}
+.run-details > summary::after {content:'';position:absolute;left:0;right:0;top:26.75px;border-top:1px solid var(--chat-line);pointer-events:none;}
+.run-details > summary[hidden] {display:none;}
+.run-details[data-collapsible=false] > .run-details-body {padding-top:0;}
+.run-details > summary:hover,.run-details > summary:focus-visible {color:var(--text);}
+.run-details > summary svg {width:14px;height:14px;transition:transform 150ms ease;}
+.run-details-body {padding:16px 0 0;}
+.run-diagnostics {margin-top:16px;color:var(--chat-muted);}
+.conversation-activity {font-size:14px;color:color-mix(in oklab,var(--text) 60%,transparent);}
+.conversation-activity > summary {display:flex;width:fit-content;max-width:100%;gap:6px;min-height:24px;padding:0;line-height:24px;}
+.conversation-activity > summary:hover,.conversation-activity > summary:focus-visible {color:var(--text);}
+.activity-icon {color:inherit;}
+.activity-icon svg {width:16px;height:16px;stroke-width:1.5;}
+.activity-chevron {margin-left:-2px;}
+.activity-operations {gap:4px;max-height:224px;margin:8px -8px 0;padding:0 8px;border:0;scrollbar-width:thin;scrollbar-color:var(--chat-line) transparent;}
+.conversation-operation {font-size:13px;color:var(--chat-secondary);}
+.conversation-operation > summary {min-height:44px;padding:10px 12px;border-radius:8px;background:var(--chat-surface);gap:10px;}
+.conversation-operation > summary:hover {background:color-mix(in srgb,var(--text) 6%,var(--bg));color:var(--text);}
+.operation-icon,.operation-status,.operation-duration {color:var(--chat-muted);}
+.operation-caption > span {color:inherit;}
+.operation-status,.operation-duration {font-size:12px;}
+.operation-details {padding:12px 0 4px;color:var(--chat-muted);}
+.operation-details > div {padding:0 12px;font-size:12px;}
+.operation-details pre {margin:8px 0 0;padding:14px;border-radius:8px;max-height:320px;}
+.conversation-working {font-size:14px;color:var(--chat-muted);}
+.conversation-jump {display:grid;place-items:center;left:50%;right:auto;transform:translateX(-50%);width:36px;height:36px;padding:0;border-radius:50%;border-color:var(--chat-line,var(--line));background:var(--bg);color:var(--text);}
+
+.conversation-content .chat-file-delivery {margin:8px 0 0;gap:12px;}
+.conversation-content .delivery-files,.conversation-content .delivery-changes {background:var(--chat-surface);border-color:var(--chat-line);border-radius:16px;}
+.conversation-content .delivery-files > header,.conversation-content .delivery-changes > summary {padding:14px 16px;gap:10px;min-height:50px;font-size:14px;}
+.conversation-content .delivery-files strong,.conversation-content .delivery-changes strong {font-weight:550;}
+.conversation-content .delivery-files li,.conversation-content .delivery-changes > article {border-color:var(--chat-line);}
+.conversation-content .delivery-file-open {min-height:68px;padding:14px 16px;gap:14px;}
+.conversation-content .delivery-file-open > svg {color:var(--chat-secondary);width:18px;height:18px;flex:none;}
+.conversation-content .delivery-file-open small {font-size:13px;color:var(--chat-muted);opacity:1;}
+.conversation-content .delivery-file-download {display:grid;place-items:center;width:32px;height:32px;margin:0 12px 0 4px;padding:7px;border-radius:6px;color:var(--chat-muted);}
+.conversation-content .delivery-file-download:hover {color:var(--text);}
+
+:root[data-theme=light] .conversation-content {--chat-secondary:#414141;--chat-muted:#696969;--chat-line:rgb(0 0 0 / 12%);}
+:root[data-theme=light] .user-message-bubble {background:#e8f3fe;color:#0c274a;}
+:root[data-theme=light] .conversation-content .inline-file-reference {color:#175a9c;}
+.composer .composer-followup {display:flex;align-items:center;justify-content:center;gap:5px;height:28px;flex:none;padding:4px 7px;border:0;border-radius:6px;background:none;color:var(--muted);font-size:12px;white-space:nowrap;cursor:pointer;}
+.composer .composer-followup:hover:not(:disabled) {background:var(--raised);color:var(--text);}
+.composer .composer-followup svg {flex:none;}
+@media (hover:none) {.conversation-content .message-actions--user {opacity:1;}}
+@media (max-width:820px) {.conversation-content,.workspace-body:not(.workspace-body--new) > .composer-wrap {width:calc(100% - 32px);}.conversation-operation > summary {gap:7px;padding:10px;}.operation-duration {display:block;}}
+@media (max-width:480px) {.operation-status {font-size:11px;}.operation-duration {font-size:11px;}.conversation-content .delivery-file-open {padding:12px;gap:10px;}.conversation-content .delivery-file-download {margin-right:8px;}.composer .composer-followup {width:28px;padding:6px;}.composer-followup span {display:none;}.composer .composer-submit-group {max-width:none;}}
+@media (prefers-reduced-motion:reduce) {.conversation-content .message-actions--user,.run-details > summary svg {transition:none;}}

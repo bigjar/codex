@@ -1,0 +1,4 @@
+const toggle=document.getElementById('toggle'),controls=document.getElementById('controls')
+toggle.addEventListener('click',()=>{controls.hidden=!controls.hidden;toggle.setAttribute('aria-expanded',String(!controls.hidden))})
+for(const button of controls.querySelectorAll('[data-command]'))button.addEventListener('click',()=>{void window.nexusCompanion.command(button.dataset.command).catch(()=>{document.getElementById('status').textContent='操作未完成'})})
+window.nexusCompanion.onState(state=>{document.getElementById('cat').hidden=state.mode!=='cat';document.getElementById('mini').hidden=state.mode==='cat';document.getElementById('status').textContent=state.waiting?`${state.waiting} 项待处理`:state.running?`${state.running} 项工作中`:state.failed?`${state.failed} 项需检查`:'空闲';document.body.classList.toggle('busy',state.running>0)})

@@ -1,33 +1,67 @@
 [package]
 name = "codex-workbench"
-version = "0.1.0"
+version = "0.6.15"
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
 name = "codex-workbench"
 path = "src/main.rs"
-required-features = ["embedded"]
+required-features = ["app-server"]
+
+[[bin]]
+name = "codex-workbench-js-host"
+path = "src/jsexec_host.rs"
+required-features = ["bundled-js-host"]
 
 [features]
-default = ["embedded"]
-embedded = ["dep:codex-core", "dep:codex-core-api", "dep:codex-protocol", "dep:codex-extension-api", "dep:codex-models-manager", "dep:codex-home", "dep:codex-arg0", "dep:codex-sandboxing"]
+default = ["app-server", "js-runtime"]
+js-runtime = ["dep:codex-code-mode", "dep:codex-code-mode-protocol"]
+bundled-js-host = ["js-runtime", "dep:codex-code-mode-host", "dep:codex-code-mode-runtime", "dep:v8"]
+embedded = ["app-server"] # Compatibility alias for existing build commands.
+app-server = ["dep:codex-core", "dep:codex-core-api", "dep:codex-extension-api", "dep:codex-models-manager", "dep:codex-home", "dep:codex-arg0", "dep:codex-sandboxing", "dep:codex-memories-extension", "dep:codex-memories-write", "dep:codex-thread-store", "dep:codex-app-server", "dep:codex-app-server-protocol", "dep:codex-utils-cli", "dep:codex-websocket-auth"]
 
 [dependencies]
+yrs = { version = "=0.28.0", features = ["small-client"] }
+codex-code-mode = { workspace = true, optional = true }
+codex-code-mode-protocol = { workspace = true, optional = true }
+codex-code-mode-host = { path = "../code-mode-host", optional = true }
+codex-code-mode-runtime = { workspace = true, optional = true }
+v8 = { workspace = true, optional = true }
 anyhow.workspace = true
-axum = { workspace = true, features = ["http1", "json", "tokio", "query"] }
+diffy.workspace = true
+base64.workspace = true
+image = { workspace = true, features = ["png", "jpeg"] }
+codex-utils-pty.workspace = true
+axum = { workspace = true, features = ["http1", "json", "tokio", "query", "ws"] }
 chrono = { workspace = true, features = ["serde"] }
 chrono-tz = "0.10"
+codex-config.workspace = true
+codex-hooks.workspace = true
+codex-core-plugins.workspace = true
+codex-exec-server.workspace = true
+codex-http-client.workspace = true
+codex-plugin.workspace = true
+codex-rmcp-client.workspace = true
+codex-skills.workspace = true
+codex-skills-extension.workspace = true
+codex-utils-absolute-path.workspace = true
+codex-utils-path-uri.workspace = true
+codex-git-utils.workspace = true
+codex-worktree.workspace = true
 cron = "0.15"
 futures = { workspace = true, features = ["std"] }
-reqwest = { workspace = true, features = ["json", "stream"] }
+reqwest = { workspace = true, features = ["json", "stream", "multipart"] }
+rmcp = { workspace = true, features = ["client", "transport-streamable-http-client"] }
 rusqlite = { version = "0.39", features = ["bundled"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-serde_yaml.workspace = true
+semver.workspace = true
+psl = "=2.1.184"
 sha2.workspace = true
 tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true, features = ["rt"] }
+tokio-tungstenite.workspace = true
 toml.workspace = true
 tower-http = { version = "0.6", features = ["fs", "limit"] }
 url.workspace = true
@@ -35,7 +69,15 @@ percent-encoding = "2"
 uuid = { workspace = true, features = ["v4", "serde"] }
 walkdir.workspace = true
 regex.workspace = true
+zip.workspace = true
+flate2.workspace = true
+tar.workspace = true
+quick-xml.workspace = true
+ironcalc_base = "=0.9.1"
+pdf-extract = "0.12.1"
+scraper = "0.29.0"
 globset.workspace = true
+libc.workspace = true
 fs2 = "0.4"
 jsonschema = { version = "0.33", default-features = false }
 async-channel.workspace = true
@@ -44,12 +86,19 @@ rustpython-parser = "0.4"
 async-recursion = "1"
 codex-core = { workspace = true, optional = true }
 codex-core-api = { workspace = true, optional = true }
-codex-protocol = { workspace = true, optional = true }
+codex-protocol.workspace = true
 codex-extension-api = { workspace = true, optional = true }
 codex-models-manager = { workspace = true, optional = true }
 codex-home = { workspace = true, optional = true }
 codex-arg0 = { workspace = true, optional = true }
 codex-sandboxing = { workspace = true, optional = true }
+codex-memories-extension = { workspace = true, optional = true }
+codex-memories-write = { workspace = true, optional = true }
+codex-thread-store = { workspace = true, optional = true }
+codex-app-server = { workspace = true, optional = true }
+codex-app-server-protocol = { workspace = true, optional = true }
+codex-utils-cli = { workspace = true, optional = true }
+codex-websocket-auth = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -1,0 +1,233 @@
+diff --git a/codex-rs/core/src/thread_manager.rs b/codex-rs/core/src/thread_manager.rs
+index 4910246f0..2d3ffe0ff 100644
+--- a/codex-rs/core/src/thread_manager.rs
++++ b/codex-rs/core/src/thread_manager.rs
+@@ -421,6 +421,8 @@ pub(crate) struct ResumeThreadWithHistoryOptions {
+ /// `Arc` reference that can be downgraded to by `LocalAgentControl` while preventing every single
+ /// function to require an `Arc<&Self>`.
+ pub(crate) struct ThreadManagerState {
++    start_initializer:
++        Option<Arc<dyn Fn(&mut StartThreadOptions) -> CodexResult<()> + Send + Sync>>,
+     // Eviction updates this registry and residency together, locking the registry first.
+     pub(crate) threads: Arc<RwLock<HashMap<ThreadId, Arc<CodexThread>>>>,
+     shared_thread_instructions: shared_instructions::SharedThreadInstructionsProviders,
+@@ -588,6 +590,7 @@ impl ThreadManager {
+             };
+         Self {
+             state: Arc::new(ThreadManagerState {
++                start_initializer: None,
+                 threads: Arc::new(RwLock::new(HashMap::new())),
+                 shared_thread_instructions: Default::default(),
+                 thread_created_tx,
+@@ -619,6 +622,19 @@ impl ThreadManager {
+         }
+     }
+ 
++    /// Install host startup attachments before any thread, resume or child starts.
++    /// Parent capability ceilings are intersected after this callback.
++    pub fn with_start_initializer(
++        mut self,
++        initializer: Arc<dyn Fn(&mut StartThreadOptions) -> CodexResult<()> + Send + Sync>,
++    ) -> Self {
++        let Some(state) = Arc::get_mut(&mut self.state) else {
++            unreachable!("start initializer must be installed before sharing the manager");
++        };
++        state.start_initializer = Some(initializer);
++        self
++    }
++
+     /// Generate every new thread identifier with the caller-provided factory.
+     pub fn with_thread_id_generator(
+         mut self,
+@@ -777,6 +793,7 @@ impl ThreadManager {
+         Self {
+             state: Arc::new(ThreadManagerState {
+                 threads: Arc::new(RwLock::new(HashMap::new())),
++                start_initializer: None,
+                 shared_thread_instructions: Default::default(),
+                 thread_created_tx,
+                 thread_id_generator: default_thread_id_generator(),
+@@ -2065,6 +2082,49 @@ impl ThreadManagerState {
+ 
+     /// Spawn a new thread with optional history and register it with the manager.
+     async fn spawn_thread(&self, mut request: ThreadSpawnRequest) -> CodexResult<NewThread> {
++        if let Some(initializer) = &self.start_initializer {
++            initializer(&mut request.options)?;
++        }
++        // Host tool ceilings must survive native delegation and cold child reload.
++        // Ordinary Codex threads have no ceiling, preserving their default tools.
++        if matches!(
++            &request.options.session_source,
++            Some(SessionSource::SubAgent(
++                codex_protocol::protocol::SubAgentSource::ThreadSpawn { .. }
++            ))
++        ) && let Some(parent_id) = request.parent_thread_id
++        {
++            let parent = self.get_thread(parent_id).await?;
++            let parent_policy = parent.session.tool_policy.as_ref();
++            if let Some(allowed) = &parent_policy.allowed_tools {
++                let mut policy = request
++                    .options
++                    .thread_extension_init
++                    .get::<codex_extension_api::ToolPolicy>()
++                    .map(|policy| policy.as_ref().clone())
++                    .unwrap_or_default();
++                policy.allowed_tools = Some(
++                    allowed
++                        .iter()
++                        .filter(|name| policy.allows(name))
++                        .cloned()
++                        .collect(),
++                );
++                policy.require_managed_sandbox |= parent_policy.require_managed_sandbox;
++                policy.require_unified_exec |= parent_policy.require_unified_exec;
++                policy.expose_additional_permissions &= parent_policy.expose_additional_permissions;
++                request.options.thread_extension_init.insert(policy);
++            }
++            if request
++                .options
++                .config
++                .features
++                .enabled(Feature::MultiAgentV2DynamicTools)
++                && request.options.dynamic_tools.is_empty()
++            {
++                request.options.dynamic_tools = parent.session.dynamic_tools().await;
++            }
++        }
+         let runtime = request.agent_control.runtime().clone();
+         let membership = runtime.admit_start()?;
+         let owns_startup = request.startup.is_none();
+diff --git a/codex-rs/core/src/thread_manager_tests.rs b/codex-rs/core/src/thread_manager_tests.rs
+index 5091ba987..28dd29e2d 100644
+--- a/codex-rs/core/src/thread_manager_tests.rs
++++ b/codex-rs/core/src/thread_manager_tests.rs
+@@ -57,6 +57,129 @@ use wiremock::MockServer;
+ 
+ const TEST_INSTALLATION_ID: &str = "11111111-1111-4111-8111-111111111111";
+ 
++#[tokio::test]
++async fn native_children_and_cold_reloads_inherit_host_tools_without_relaxing_policy() {
++    use codex_extension_api::ToolPolicy;
++    use codex_protocol::ToolName;
++    let temp = tempdir().expect("tempdir");
++    let mut config = test_config().await;
++    config.codex_home = temp.path().abs();
++    config.cwd = temp.path().abs();
++    config
++        .features
++        .enable(Feature::MultiAgentV2DynamicTools)
++        .expect("enable dynamic host tools");
++    let initialized = Arc::new(std::sync::atomic::AtomicUsize::new(0));
++    let observed = initialized.clone();
++    let manager = ThreadManager::with_models_provider_and_home_for_tests(
++        CodexAuth::from_api_key("dummy"),
++        config.model_provider.clone(),
++        config.codex_home.to_path_buf(),
++        Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
++    )
++    .with_start_initializer(Arc::new(move |_| {
++        observed.fetch_add(1, Ordering::SeqCst);
++        Ok(())
++    }));
++    let read = ToolName::plain("wb_read_file");
++    let write = ToolName::plain("wb_apply_patch");
++    let mut options = StartThreadOptions::new(config.clone());
++    options.dynamic_tools = vec![codex_protocol::dynamic_tools::DynamicToolSpec::Function(
++        codex_protocol::dynamic_tools::DynamicToolFunctionSpec {
++            name: "wb_read_file".into(),
++            description: "Read through host policy".into(),
++            input_schema: serde_json::json!({"type":"object","properties":{}}),
++            defer_loading: false,
++        },
++    )];
++    options.thread_extension_init.insert(ToolPolicy {
++        allowed_tools: Some(vec![read.clone(), write.clone()]),
++        expose_additional_permissions: false,
++        ..Default::default()
++    });
++    let root = manager.start_thread(options).await.expect("root");
++    let source = SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
++        parent_thread_id: root.thread_id,
++        depth: 1,
++        agent_path: None,
++        agent_nickname: None,
++        agent_role: None,
++    });
++    let control = root
++        .thread
++        .session
++        .services
++        .local_agent_runtime
++        .control(root.thread.session.session_id());
++    let mut child_options = StartThreadOptions::new(config.clone());
++    child_options.session_source = Some(source.clone());
++    child_options.history_mode = Some(ThreadHistoryMode::Legacy);
++    child_options.thread_extension_init.insert(ToolPolicy {
++        allowed_tools: Some(vec![read.clone()]),
++        require_unified_exec: true,
++        ..Default::default()
++    });
++    let child = manager
++        .state
++        .spawn_child_thread(child_options, control.clone(), Some(root.thread_id), None)
++        .await
++        .expect("child");
++    let policy = &child.thread.session.tool_policy;
++    assert!(policy.allows(&read));
++    assert!(!policy.allows(&write));
++    assert!(!policy.allows(&ToolName::plain("exec_command")));
++    assert!(policy.require_unified_exec);
++    assert!(!policy.expose_additional_permissions);
++    assert_eq!(child.thread.session.dynamic_tools().await.len(), 1);
++    child.thread.ensure_rollout_materialized().await;
++    child
++        .thread
++        .flush_rollout()
++        .await
++        .expect("flush child history");
++    let rollout = child.thread.rollout_path().expect("child rollout");
++    let history = RolloutRecorder::get_rollout_history(&rollout)
++        .await
++        .expect("saved child history");
++    child.thread.shutdown_and_wait().await.expect("stop child");
++    manager.remove_thread(&child.thread_id).await;
++    let reloaded = manager
++        .state
++        .resume_thread_with_history_with_source(ResumeThreadWithHistoryOptions {
++            config,
++            initial_history: history,
++            agent_control: control,
++            session_source: source,
++            parent_thread_id: Some(root.thread_id),
++            environment_selections: None,
++            inherited_environments: None,
++            inherited_instructions: None,
++            inherited_exec_policy: None,
++            client_mcp_extensions: None,
++        })
++        .await
++        .expect("cold reload");
++    assert!(reloaded.thread.session.tool_policy.allows(&read));
++    assert!(
++        !reloaded
++            .thread
++            .session
++            .tool_policy
++            .allows(&ToolName::plain("exec_command"))
++    );
++    assert_eq!(reloaded.thread.session.dynamic_tools().await.len(), 1);
++    assert_eq!(
++        initialized.load(Ordering::SeqCst),
++        3,
++        "host initializer must run on roots, children and cold reloads"
++    );
++    let report = manager
++        .shutdown_all_threads_bounded(Duration::from_secs(10))
++        .await;
++    assert!(report.submit_failed.is_empty());
++    assert!(report.timed_out.is_empty());
++}
++
+ struct ParentInstructionsProvider(codex_extension_api::Instructions);
+ 
+ impl codex_extension_api::UserInstructionsProvider for ParentInstructionsProvider {

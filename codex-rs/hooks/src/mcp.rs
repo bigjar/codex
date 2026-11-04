@@ -25,6 +25,15 @@ pub struct HookMcpOutput {
 ///
 /// Implementations own server readiness, policy enforcement, timeout handling, and elicitation.
 pub trait HookMcpExecutor: Send + Sync {
+    /// Optional event-aware host delegation; ordinary MCP implementations keep their wire unchanged.
+    fn execute_event(
+        &self,
+        call: HookMcpCall,
+        _event: Value,
+    ) -> BoxFuture<'_, anyhow::Result<HookMcpOutput>> {
+        self.execute(call)
+    }
+
     /// Returns text that is interpreted using ordinary command-hook output semantics.
     fn execute(&self, call: HookMcpCall) -> BoxFuture<'_, anyhow::Result<HookMcpOutput>>;
 }

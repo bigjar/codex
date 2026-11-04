@@ -4,6 +4,7 @@
 
 use std::future::Future;
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use codex_utils_pty::Command;
@@ -22,7 +23,8 @@ use crate::protocol_mode::McpProtocolMode;
 use codex_utils_pty::Child;
 
 pub(super) struct LocalStdioTransport {
-    child: Box<Child>,
+    child: Arc<tokio::sync::Mutex<Child>>,
+    process_id: Option<u32>,
     transport: StdioTransport,
 }
 
@@ -55,9 +57,11 @@ impl LocalStdioTransport {
                 StdioTransport::V20260728(BoundedStdioTransport::new(stdin, stdout, program_name))
             }
         };
+        let process_id = child.id();
         Ok((
             Self {
-                child: Box::new(child),
+                child: Arc::new(tokio::sync::Mutex::new(child)),
+                process_id,
                 transport,
             },
             stderr,
@@ -65,7 +69,10 @@ impl LocalStdioTransport {
     }
 
     pub(super) fn id(&self) -> Option<u32> {
-        self.child.id()
+        self.process_id
+    }
+    pub(super) fn child(&self) -> Arc<tokio::sync::Mutex<Child>> {
+        self.child.clone()
     }
 }
 
@@ -94,9 +101,10 @@ impl Transport<RoleClient> for LocalStdioTransport {
             StdioTransport::Legacy(transport) => transport.close().await?,
             StdioTransport::V20260728(transport) => transport.close().await?,
         }
-        match tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await {
+        let mut child = self.child.lock().await;
+        match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
             Ok(status) => status.map(|_| ()),
-            Err(_) => self.child.kill().await,
+            Err(_) => child.kill().await,
         }
     }
 }

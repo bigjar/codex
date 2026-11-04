@@ -29,6 +29,7 @@ use codex_protocol::MemoryVersion;
 use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::ReasoningSummary;
+use codex_protocol::models::PermissionProfile;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::InternalSessionSource;
@@ -79,12 +80,40 @@ impl StageOneRequestContext {
 
 pub(crate) struct MemoryStartupContext {
     version: MemoryVersion,
+    allowed_sources: Vec<String>,
+    consolidation_permission_profile: Option<PermissionProfile>,
     thread_id: ThreadId,
     thread: Arc<CodexThread>,
     thread_manager: Arc<ThreadManager>,
     auth_manager: Arc<AuthManager>,
     provider: SharedModelProvider,
     session_telemetry: SessionTelemetry,
+}
+
+// State metadata persists string enum variants directly and data-bearing
+// variants as JSON. Keep the historical display filter too for older records.
+fn source_filter_encodings(sources: &[SessionSource]) -> Vec<String> {
+    let mut encodings = Vec::new();
+    for source in sources {
+        let display = source.to_string();
+        // Only retain a legacy label when parsing it yields the same source.
+        // E.g. Custom("exec") must not accidentally authorize Exec records.
+        if SessionSource::from_startup_arg(&display).ok().as_ref() == Some(source)
+            && !encodings.contains(&display)
+        {
+            encodings.push(display);
+        }
+        if let Ok(encoded) = serde_json::to_value(source) {
+            let encoded = match encoded {
+                serde_json::Value::String(value) => value,
+                value => value.to_string(),
+            };
+            if !encodings.contains(&encoded) {
+                encodings.push(encoded);
+            }
+        }
+    }
+    encodings
 }
 
 fn memory_metric_tags<'a>(
@@ -135,6 +164,7 @@ fn build_session_telemetry(
 }
 
 impl MemoryStartupContext {
+    #[cfg(test)]
     pub(crate) fn new(
         thread_manager: Arc<ThreadManager>,
         auth_manager: Arc<AuthManager>,
@@ -142,6 +172,29 @@ impl MemoryStartupContext {
         thread: Arc<CodexThread>,
         config: &Config,
         source: SessionSource,
+    ) -> Self {
+        Self::new_with_allowed_sources(
+            thread_manager,
+            auth_manager,
+            thread_id,
+            thread,
+            config,
+            source,
+            codex_rollout::INTERACTIVE_SESSION_SOURCES.clone(),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_allowed_sources(
+        thread_manager: Arc<ThreadManager>,
+        auth_manager: Arc<AuthManager>,
+        thread_id: ThreadId,
+        thread: Arc<CodexThread>,
+        config: &Config,
+        source: SessionSource,
+        allowed_sources: Vec<SessionSource>,
+        consolidation_permission_profile: Option<PermissionProfile>,
     ) -> Self {
         let provider = create_model_provider(
             config.model_provider.clone(),
@@ -155,6 +208,8 @@ impl MemoryStartupContext {
             config,
             source,
             provider,
+            allowed_sources,
+            consolidation_permission_profile,
         )
     }
 
@@ -176,9 +231,12 @@ impl MemoryStartupContext {
             config,
             source,
             provider,
+            codex_rollout::INTERACTIVE_SESSION_SOURCES.clone(),
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_with_provider(
         thread_manager: Arc<ThreadManager>,
         auth_manager: Arc<AuthManager>,
@@ -187,6 +245,8 @@ impl MemoryStartupContext {
         config: &Config,
         source: SessionSource,
         provider: SharedModelProvider,
+        allowed_sources: Vec<SessionSource>,
+        consolidation_permission_profile: Option<PermissionProfile>,
     ) -> Self {
         let model = config.model.as_deref().unwrap_or("unknown");
         let session_telemetry = build_session_telemetry(
@@ -200,6 +260,8 @@ impl MemoryStartupContext {
 
         Self {
             version: config.memories.version,
+            allowed_sources: source_filter_encodings(&allowed_sources),
+            consolidation_permission_profile,
             thread_id,
             thread,
             thread_manager,
@@ -207,6 +269,14 @@ impl MemoryStartupContext {
             provider,
             session_telemetry,
         }
+    }
+
+    pub(crate) fn allowed_sources(&self) -> &[String] {
+        &self.allowed_sources
+    }
+
+    pub(crate) fn consolidation_permission_profile(&self) -> Option<&PermissionProfile> {
+        self.consolidation_permission_profile.as_ref()
     }
 
     pub(crate) fn thread_id(&self) -> ThreadId {
@@ -457,5 +527,29 @@ impl MemoryStartupContext {
         self.thread_manager.remove_thread(&thread_id).await;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod source_filter_tests {
+    use super::source_filter_encodings;
+    use codex_protocol::protocol::SessionSource;
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn source_filters_include_canonical_custom_and_legacy_encoding() {
+        assert_eq!(
+            source_filter_encodings(&[SessionSource::Custom("nexus".into()), SessionSource::Exec]),
+            vec![
+                "nexus".to_owned(),
+                r#"{"custom":"nexus"}"#.to_owned(),
+                "exec".to_owned()
+            ],
+        );
+        assert_eq!(
+            source_filter_encodings(&[SessionSource::Custom("exec".into())]),
+            vec![r#"{"custom":"exec"}"#.to_owned()],
+        );
+        assert!(source_filter_encodings(&[]).is_empty());
     }
 }

@@ -18,7 +18,6 @@ use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::TokenUsage;
-use codex_rollout::INTERACTIVE_SESSION_SOURCES;
 use codex_rollout::RolloutItem;
 use codex_secrets::redact_secrets;
 use futures::StreamExt;
@@ -120,16 +119,16 @@ async fn claim_startup_jobs(
     context: &MemoryStartupContext,
     memories_config: &MemoriesConfig,
 ) -> Option<Vec<codex_state::Stage1JobClaim>> {
+    // The state query treats an empty source filter as unrestricted. The host's
+    // explicit empty allowlist instead means no eligible extraction sources.
+    if context.allowed_sources().is_empty() {
+        return Some(Vec::new());
+    }
     let Some(state_db) = context.memory_store().await else {
         // This should not happen.
         warn!("state db unavailable while claiming phase-1 startup jobs; skipping");
         return None;
     };
-
-    let allowed_sources = INTERACTIVE_SESSION_SOURCES
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
 
     match state_db
         .claim_stage1_jobs_for_startup(
@@ -139,7 +138,7 @@ async fn claim_startup_jobs(
                 max_claimed: memories_config.max_rollouts_per_startup,
                 max_age_days: memories_config.max_rollout_age_days,
                 min_rollout_idle_hours: memories_config.min_rollout_idle_hours,
-                allowed_sources: allowed_sources.as_slice(),
+                allowed_sources: context.allowed_sources(),
                 lease_seconds: crate::stage_one::JOB_LEASE_SECONDS,
             },
         )

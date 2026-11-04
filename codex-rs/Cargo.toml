@@ -627,6 +627,16 @@ ignored = [
 # use CARGO_PROFILE_DEV_DEBUG=full (or CARGO_PROFILE_TEST_DEBUG=full) for locals.
 debug = "line-tables-only"
 
+# The local host links the official app-server into one development executable.
+# Cargo copies this image before tests; retaining its large symbol table makes
+# first execution of that fresh image exceed the host readiness deadline on macOS.
+# Reuse dev-small's symbol policy only for Workbench; upstream dev defaults stay intact.
+[profile.dev.package.codex-workbench]
+strip = "symbols"
+
+[profile.test.package.codex-workbench]
+strip = "symbols"
+
 [profile.dev-small]
 inherits = "dev"
 opt-level = 0

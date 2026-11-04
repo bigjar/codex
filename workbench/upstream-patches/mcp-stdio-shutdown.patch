@@ -1,0 +1,460 @@
+diff --git a/codex-rs/rmcp-client/src/local_stdio_transport.rs b/codex-rs/rmcp-client/src/local_stdio_transport.rs
+index 381aad1a9..7f8658106 100644
+--- a/codex-rs/rmcp-client/src/local_stdio_transport.rs
++++ b/codex-rs/rmcp-client/src/local_stdio_transport.rs
+@@ -4,6 +4,7 @@
+ 
+ use std::future::Future;
+ use std::io;
++use std::sync::Arc;
+ use std::time::Duration;
+ 
+ use codex_utils_pty::Command;
+@@ -22,7 +23,8 @@ use crate::protocol_mode::McpProtocolMode;
+ use codex_utils_pty::Child;
+ 
+ pub(super) struct LocalStdioTransport {
+-    child: Box<Child>,
++    child: Arc<tokio::sync::Mutex<Child>>,
++    process_id: Option<u32>,
+     transport: StdioTransport,
+ }
+ 
+@@ -55,9 +57,11 @@ impl LocalStdioTransport {
+                 StdioTransport::V20260728(BoundedStdioTransport::new(stdin, stdout, program_name))
+             }
+         };
++        let process_id = child.id();
+         Ok((
+             Self {
+-                child: Box::new(child),
++                child: Arc::new(tokio::sync::Mutex::new(child)),
++                process_id,
+                 transport,
+             },
+             stderr,
+@@ -65,7 +69,10 @@ impl LocalStdioTransport {
+     }
+ 
+     pub(super) fn id(&self) -> Option<u32> {
+-        self.child.id()
++        self.process_id
++    }
++    pub(super) fn child(&self) -> Arc<tokio::sync::Mutex<Child>> {
++        self.child.clone()
+     }
+ }
+ 
+@@ -94,9 +101,10 @@ impl Transport<RoleClient> for LocalStdioTransport {
+             StdioTransport::Legacy(transport) => transport.close().await?,
+             StdioTransport::V20260728(transport) => transport.close().await?,
+         }
+-        match tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await {
++        let mut child = self.child.lock().await;
++        match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+             Ok(status) => status.map(|_| ()),
+-            Err(_) => self.child.kill().await,
++            Err(_) => child.kill().await,
+         }
+     }
+ }
+diff --git a/codex-rs/rmcp-client/src/stdio_server_launcher.rs b/codex-rs/rmcp-client/src/stdio_server_launcher.rs
+index 92ccfa210..519dbd456 100644
+--- a/codex-rs/rmcp-client/src/stdio_server_launcher.rs
++++ b/codex-rs/rmcp-client/src/stdio_server_launcher.rs
+@@ -23,10 +23,6 @@ use std::path::PathBuf;
+ use std::sync::Arc;
+ use std::sync::atomic::AtomicBool;
+ use std::sync::atomic::Ordering;
+-#[cfg(unix)]
+-use std::thread::sleep;
+-#[cfg(unix)]
+-use std::thread::spawn;
+ use std::time::Duration;
+ 
+ use anyhow::Result;
+@@ -244,12 +240,16 @@ struct StdioServerProcessHandleInner {
+     program_name: String,
+     kind: StdioServerProcessKind,
+     terminated: AtomicBool,
++    terminate_gate: tokio::sync::Mutex<()>,
+     // An escaped descendant can keep stderr open after the MCP server exits.
+     stderr_reader: Option<watch::Sender<()>>,
+ }
+ 
+ enum StdioServerProcessKind {
+-    Local(Option<LocalProcessTerminator>),
++    Local {
++        terminator: Option<LocalProcessTerminator>,
++        child: Arc<tokio::sync::Mutex<codex_utils_pty::Child>>,
++    },
+     Executor(Arc<dyn ExecProcess>),
+ }
+ 
+@@ -394,7 +394,12 @@ impl LocalStdioServerLauncher {
+             }));
+             stop_tx
+         });
+-        let process = StdioServerProcessHandle::local(program_name, terminator, stderr_reader);
++        let child = match &transport {
++            StdioServerTransportInner::Local(transport) => transport.child(),
++            StdioServerTransportInner::Executor(_) => unreachable!("local launcher transport"),
++        };
++        let process =
++            StdioServerProcessHandle::local(program_name, terminator, stderr_reader, child);
+ 
+         Ok(StdioServerTransport {
+             inner: transport,
+@@ -419,21 +424,20 @@ impl LocalProcessTerminator {
+ 
+     #[cfg(unix)]
+     fn terminate(&self) {
+-        let process_group_id = self.process_group_id;
+-        let should_escalate = match terminate_process_group(process_group_id) {
+-            Ok(exists) => exists,
+-            Err(error) => {
+-                warn!("Failed to terminate MCP process group {process_group_id}: {error}");
+-                false
+-            }
+-        };
+-        if should_escalate {
+-            spawn(move || {
+-                sleep(PROCESS_GROUP_TERM_GRACE_PERIOD);
+-                if let Err(error) = kill_process_group(process_group_id) {
+-                    warn!("Failed to kill MCP process group {process_group_id}: {error}");
+-                }
+-            });
++        if let Err(error) = terminate_process_group(self.process_group_id) {
++            warn!(
++                "Failed to terminate MCP process group {}: {error}",
++                self.process_group_id
++            );
++        }
++    }
++    #[cfg(unix)]
++    fn kill(&self) {
++        if let Err(error) = kill_process_group(self.process_group_id) {
++            warn!(
++                "Failed to kill MCP process group {}: {error}",
++                self.process_group_id
++            );
+         }
+     }
+ 
+@@ -454,17 +458,43 @@ impl LocalProcessTerminator {
+     fn terminate(&self) {}
+ }
+ 
++#[cfg(unix)]
++fn wait_without_reaping(pid: u32) -> io::Result<()> {
++    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
++    loop {
++        // SAFETY: this is our still-owned child. WNOWAIT observes termination
++        // without releasing its PID before process-group cleanup finishes.
++        if unsafe {
++            libc::waitid(
++                libc::P_PID,
++                pid as libc::id_t,
++                info.as_mut_ptr(),
++                libc::WEXITED | libc::WNOWAIT,
++            )
++        } == 0
++        {
++            return Ok(());
++        }
++        let error = io::Error::last_os_error();
++        if error.kind() != io::ErrorKind::Interrupted {
++            return Err(error);
++        }
++    }
++}
++
+ impl StdioServerProcessHandle {
+     fn local(
+         program_name: String,
+         terminator: Option<LocalProcessTerminator>,
+         stderr_reader: Option<watch::Sender<()>>,
++        child: Arc<tokio::sync::Mutex<codex_utils_pty::Child>>,
+     ) -> Self {
+         Self {
+             inner: Arc::new(StdioServerProcessHandleInner {
+                 program_name,
+-                kind: StdioServerProcessKind::Local(terminator),
++                kind: StdioServerProcessKind::Local { terminator, child },
+                 terminated: AtomicBool::new(false),
++                terminate_gate: tokio::sync::Mutex::new(()),
+                 stderr_reader,
+             }),
+         }
+@@ -476,22 +506,69 @@ impl StdioServerProcessHandle {
+                 program_name,
+                 kind: StdioServerProcessKind::Executor(process),
+                 terminated: AtomicBool::new(false),
++                terminate_gate: tokio::sync::Mutex::new(()),
+                 stderr_reader: None,
+             }),
+         }
+     }
+ 
+     pub(crate) async fn terminate(&self) -> io::Result<()> {
+-        if self.inner.terminated.swap(true, Ordering::AcqRel) {
++        // Cleanup owns the process handle independently of the awaiting caller.
++        // Cancelling a request must not release the child between TERM and reap.
++        let process = self.clone();
++        tokio::spawn(async move { process.terminate_owned().await })
++            .await
++            .map_err(io::Error::other)?
++    }
++
++    async fn terminate_owned(&self) -> io::Result<()> {
++        let _gate = self.inner.terminate_gate.lock().await;
++        if self.inner.terminated.load(Ordering::Acquire) {
+             return Ok(());
+         }
+ 
+         let result = match &self.inner.kind {
+-            StdioServerProcessKind::Local(Some(terminator)) => {
+-                terminator.terminate();
+-                Ok(())
++            StdioServerProcessKind::Local { terminator, child } => {
++                let mut child = child.lock().await;
++                if let Some(pid) = child.id() {
++                    if let Some(terminator) = terminator {
++                        terminator.terminate();
++                    }
++                    #[cfg(unix)]
++                    {
++                        // WNOWAIT pins the exited child's PID until the final group
++                        // signal. Never schedule a later signal after reaping it.
++                        let mut exited =
++                            tokio::task::spawn_blocking(move || wait_without_reaping(pid));
++                        match tokio::time::timeout(PROCESS_GROUP_TERM_GRACE_PERIOD, &mut exited)
++                            .await
++                        {
++                            Ok(Ok(Ok(()))) => {}
++                            Ok(Ok(Err(error))) => return Err(error),
++                            Ok(Err(error)) => return Err(io::Error::other(error)),
++                            Err(_) => {}
++                        }
++                        if let Some(terminator) = terminator {
++                            terminator.kill();
++                        }
++                        let result = child.kill().await;
++                        if !exited.is_finished() {
++                            let _ = exited.await;
++                        }
++                        result
++                    }
++                    #[cfg(not(unix))]
++                    {
++                        let _ = pid;
++                        match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
++                            Ok(result) => result.map(|_| ()),
++                            Err(_) => child.kill().await,
++                        }
++                    }
++                } else {
++                    Ok(())
++                }
+             }
+-            StdioServerProcessKind::Local(None) => Ok(()),
+             StdioServerProcessKind::Executor(process) => match process.terminate().await {
+                 Ok(()) => Ok(()),
+                 Err(error) => {
+@@ -500,6 +577,9 @@ impl StdioServerProcessHandle {
+                 }
+             },
+         };
++        if result.is_ok() {
++            self.inner.terminated.store(true, Ordering::Release);
++        }
+         if let Some(stderr_reader) = &self.inner.stderr_reader {
+             stderr_reader.send_replace(());
+         }
+@@ -514,10 +594,24 @@ impl Drop for StdioServerProcessHandleInner {
+         }
+ 
+         match &self.kind {
+-            StdioServerProcessKind::Local(Some(terminator)) => {
+-                terminator.terminate();
++            StdioServerProcessKind::Local {
++                terminator: Some(terminator),
++                child,
++            } => {
++                // Drop cannot await the grace period. Force the group while its
++                // Child is still owned; never signal a bare reusable PID later.
++                if let Ok(child) = child.try_lock()
++                    && child.id().is_some()
++                {
++                    #[cfg(unix)]
++                    terminator.kill();
++                    #[cfg(not(unix))]
++                    terminator.terminate();
++                }
+             }
+-            StdioServerProcessKind::Local(None) => {}
++            StdioServerProcessKind::Local {
++                terminator: None, ..
++            } => {}
+             StdioServerProcessKind::Executor(process) => {
+                 let process = Arc::clone(process);
+                 let program_name = self.program_name.clone();
+@@ -724,6 +818,138 @@ mod tests {
+     use codex_protocol::shell_environment;
+     use pretty_assertions::assert_eq;
+ 
++    #[cfg(unix)]
++    async fn owned_stdio_fixture(ignore_term: bool) -> io::Result<(StdioServerTransport, u32)> {
++        let root = std::env::temp_dir();
++        let script = format!(
++            "{}printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}}'; exec /bin/cat >/dev/null",
++            if ignore_term { "trap '' TERM; " } else { "" }
++        );
++        let mut transport = LocalStdioServerLauncher::new(root.clone())
++            .launch(StdioServerCommand::new(
++                "/bin/sh".into(),
++                vec!["-c".into(), script.into()],
++                None,
++                vec![],
++                Some(root.to_string_lossy().into()),
++                McpProtocolMode::Legacy,
++            ))
++            .await?;
++        assert!(
++            tokio::time::timeout(Duration::from_secs(5), transport.receive())
++                .await
++                .map_err(io::Error::other)?
++                .is_some()
++        );
++        let pid = match &transport.inner {
++            StdioServerTransportInner::Local(local) => local.id().unwrap(),
++            _ => unreachable!(),
++        };
++        Ok((transport, pid))
++    }
++    #[cfg(unix)]
++    fn assert_reaped(pid: u32) {
++        // SAFETY: signal 0 only probes existence; successful termination must
++        // already have reaped this owned child before the API returns.
++        assert_eq!(
++            unsafe { libc::kill(pid as libc::pid_t, 0) },
++            -1,
++            "stdio child {pid} still exists"
++        );
++        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
++    }
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn local_shutdown_waits_for_reap_and_repeated_concurrent_close() -> io::Result<()> {
++        let (mut transport, pid) = owned_stdio_fixture(false).await?;
++        let first = transport.process_handle();
++        let second = first.clone();
++        let (a, b) = tokio::join!(first.terminate(), second.terminate());
++        a?;
++        b?;
++        assert_reaped(pid);
++        first.terminate().await?;
++        transport.close().await?;
++        assert_reaped(pid);
++        Ok(())
++    }
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn cancelled_terminate_can_resume_and_reaps_term_ignoring_child() -> io::Result<()> {
++        let (mut transport, pid) = owned_stdio_fixture(true).await?;
++        let process = transport.process_handle();
++        // Poll through TERM and into the owned grace/reap wait, then cancel the
++        // future. A later close must resume cleanup rather than observe a flag
++        // that claimed completion as soon as the first signal was sent.
++        assert!(process.terminate().now_or_never().is_none());
++        assert!(!process.inner.terminated.load(Ordering::Acquire));
++        process.terminate().await?;
++        assert_reaped(pid);
++        transport.close().await?;
++        Ok(())
++    }
++
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn cancelled_cleanup_keeps_leader_and_descendant_owned_through_group_kill()
++    -> io::Result<()> {
++        let temp = tempfile::tempdir()?;
++        let fifo = temp.path().join("ready");
++        let pids = temp.path().join("descendant");
++        let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes())
++            .map_err(io::Error::other)?;
++        // SAFETY: the path is a fresh private fixture path, with no embedded NUL.
++        if unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) } != 0 {
++            return Err(io::Error::last_os_error());
++        }
++        let script = r#"trap '' TERM; /bin/sh -c 'trap "" TERM; printf ready > "$BOOT_FIFO"; exec /bin/sleep 300' >/dev/null & echo $! > "$DESCENDANT_PID"; read ready < "$BOOT_FIFO"; printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}'; exec /bin/cat >/dev/null"#;
++        let mut transport = LocalStdioServerLauncher::new(temp.path().to_owned())
++            .launch(StdioServerCommand::new(
++                "/bin/sh".into(),
++                vec!["-c".into(), script.into()],
++                Some(HashMap::from([
++                    ("BOOT_FIFO".into(), fifo.into_os_string()),
++                    ("DESCENDANT_PID".into(), pids.clone().into_os_string()),
++                ])),
++                vec![],
++                Some(temp.path().to_string_lossy().into()),
++                McpProtocolMode::Legacy,
++            ))
++            .await?;
++        assert!(
++            tokio::time::timeout(Duration::from_secs(5), transport.receive())
++                .await
++                .map_err(io::Error::other)?
++                .is_some()
++        );
++        let leader = match &transport.inner {
++            StdioServerTransportInner::Local(local) => local.id().unwrap(),
++            _ => unreachable!(),
++        };
++        let descendant = std::fs::read_to_string(pids)?
++            .trim()
++            .parse::<u32>()
++            .map_err(io::Error::other)?;
++        let process = transport.process_handle();
++        assert!(process.terminate().now_or_never().is_none());
++        transport.close().await?;
++        assert_reaped(leader);
++        // A grandchild is reaped by the OS after orphaning, not by this client.
++        // It must already be dead when close returns, even if init has not yet
++        // collected its zombie; never allow a still-running ignored descendant.
++        if unsafe { libc::kill(descendant as libc::pid_t, 0) } == 0 {
++            let state = std::process::Command::new("ps")
++                .args(["-p", &descendant.to_string(), "-o", "stat="])
++                .output()?;
++            let state = String::from_utf8_lossy(&state.stdout);
++            assert!(
++                state.trim().is_empty() || state.trim().starts_with('Z'),
++                "descendant still running: {state}"
++            );
++        }
++        Ok(())
++    }
++
+     #[test]
+     fn remote_env_policy_uses_core_env_without_remote_source_vars() {
+         let policy = ExecutorStdioServerLauncher::remote_env_policy(&[], &HashMap::new());
+diff --git a/codex-rs/rmcp-client/tests/process_group_cleanup.rs b/codex-rs/rmcp-client/tests/process_group_cleanup.rs
+index 704310583..c1805bd02 100644
+--- a/codex-rs/rmcp-client/tests/process_group_cleanup.rs
++++ b/codex-rs/rmcp-client/tests/process_group_cleanup.rs
+@@ -174,6 +174,15 @@ async fn shutdown_kills_initialized_stdio_server_with_in_flight_operation() -> R
+ 
+     client.shutdown().await;
+ 
++    assert!(
++        !process_exists(server_pid),
++        "shutdown returned before reaping in-flight stdio server {server_pid}"
++    );
++    tokio::join!(client.shutdown(), client.shutdown());
++    assert!(
++        !process_exists(server_pid),
++        "repeated shutdown resurrected stdio server"
++    );
+     wait_for_process_exit(server_pid).await?;
+     let _ = tokio::time::timeout(Duration::from_secs(5), call_task).await?;
+     Ok(())

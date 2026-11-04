@@ -702,7 +702,7 @@ impl TurnRequestProcessor {
             }
         };
 
-        if turn_has_input && started {
+        if turn_has_input && started && !crate::host_runtime::is_hosted() {
             let config_snapshot = thread.config_snapshot().await;
             if config_snapshot.is_primary_environment_configured() {
                 codex_memories_write::start_memories_startup_task(

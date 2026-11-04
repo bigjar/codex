@@ -45,6 +45,10 @@ pub fn safe_path(root: &Path, data: &Path, raw: &str, permission: Permission) ->
         "运行数据不可通过工具访问"
     );
     ensure!(
+        !resolved.components().collect::<Vec<_>>().windows(2).any(|parts|parts[0].as_os_str()==".codex" && parts[1].as_os_str()=="environments"),
+        "环境配置仅可通过受审核环境编辑器修改"
+    );
+    ensure!(
         !resolved
             .strip_prefix(&root)
             .unwrap_or(&resolved)
@@ -110,10 +114,13 @@ impl Progress {
         let mutating = matches!(
             tool,
             "apply_patch"
+                | "artifact_edit"
                 | "move_file"
                 | "delete_file"
                 | "edit_restore"
+                | "browser_save_download"
                 | "run_command"
+                | "plugin_hook_command"
                 | "run_tests"
                 | "run_diagnostics"
                 | "start_process"
@@ -121,7 +128,8 @@ impl Progress {
                 | "job_kill"
                 | "update_scheduled_task"
                 | "delete_scheduled_task"
-        ) || result["_approval_required"] == true;
+        ) || result["_approval_required"] == true
+            || tool.starts_with("computer_") && !crate::tools::read_only(tool);
         if mutating {
             if result["ok"] == false {
                 self.failures.insert(key.clone());
@@ -132,8 +140,16 @@ impl Progress {
         if result["ok"] != false
             && (matches!(
                 tool,
-                "apply_patch" | "move_file" | "delete_file" | "edit_restore" | "run_command"
-            ) || tool.starts_with("external_") && result["_approval_required"] == true)
+                "apply_patch"
+                    | "artifact_edit"
+                    | "move_file"
+                    | "delete_file"
+                    | "edit_restore"
+                    | "browser_save_download"
+                    | "run_command"
+                    | "plugin_hook_command"
+            ) || tool.starts_with("external_") && result["_approval_required"] == true
+                || tool.starts_with("computer_") && !crate::tools::read_only(tool))
         {
             self.passed_checks.clear();
             if let Some(path) = args["path"].as_str() {
@@ -225,6 +241,33 @@ mod tests {
         p.effect("apply_patch", &json!({"path":"a"}), &json!({"ok":true}));
         assert!(p.passed_checks.is_empty());
         p.effect("run_command", &json!({}), &json!({"ok":false}));
+        assert!(p.blocked());
+    }
+    #[test]
+    fn desktop_mutations_invalidate_previous_checks() {
+        let mut p = Progress::default();
+        p.effect(
+            "run_tests",
+            &json!({"target":"backend"}),
+            &json!({"ok":true}),
+        );
+        p.effect(
+            "computer_snapshot",
+            &json!({"app_id":"editor"}),
+            &json!({"ok":true,"_approval_required":false}),
+        );
+        assert!(p.passed_checks.contains("backend"));
+        p.effect(
+            "computer_type",
+            &json!({"app_id":"editor","text":"changed"}),
+            &json!({"ok":true,"_approval_required":false}),
+        );
+        assert!(p.passed_checks.is_empty());
+        p.effect(
+            "computer_key",
+            &json!({"app_id":"editor","key":"Enter"}),
+            &json!({"ok":false,"_approval_required":false}),
+        );
         assert!(p.blocked());
     }
 }

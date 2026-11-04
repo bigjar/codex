@@ -1,0 +1,64 @@
+.skills-page {position:relative;max-width:1440px;width:100%;box-sizing:border-box;align-self:center;}
+.skills-page .integrations-heading {margin-bottom:26px;}
+.skills-page .integrations-toolbar {border:0;margin-bottom:18px;}
+.skills-page .integrations-tabs {gap:8px;}
+.skills-page .integrations-tabs button {padding:8px 16px;border-radius:24px;color:var(--muted);}
+.skills-page .integrations-tabs button[aria-selected=true] {background:var(--raised);color:var(--text);}
+.skills-page .integrations-tabs span {background:transparent;}
+.skill-source-select {justify-content:flex-end;margin:0 0 16px;}
+.skill-source-select select {background:var(--bg);color:var(--text);border-color:var(--line);}
+.skills-page .integration-grid {grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 36px;}
+.skills-page .integration-card {border:0;border-radius:0;background:transparent;padding:18px 0;}
+.skills-page .integration-card-top {gap:14px;margin-bottom:8px;}
+.skills-page .integration-card h2 {color:var(--text);font-weight:500;}
+.skills-page .integration-icon.skill,.skillhub-icon {border:1px solid var(--line);color:var(--text);background:transparent;border-radius:11px;}
+.skills-page .integration-card>p {color:var(--muted);display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden;}
+.skills-page .integration-card-actions {margin-top:12px;}
+.skills-page .integration-card-meta {color:var(--muted)!important;overflow-wrap:anywhere;}
+.skillhub-categories {display:flex;flex-wrap:wrap;gap:6px;margin:0 0 24px;}
+.skillhub-categories button {background:transparent;border:0;border-radius:8px;padding:7px 10px;color:var(--muted);font-size:var(--type-ui);cursor:pointer;}
+.skillhub-categories button:hover,.skillhub-categories button[aria-pressed=true] {background:var(--raised);color:var(--text);}
+.skillhub-section-heading {display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:10px;}
+.skillhub-section-heading h2 {font-size:var(--type-body);font-weight:500;margin:0;color:var(--text);}
+.skillhub-section-heading>span {font-size:var(--type-meta);color:var(--muted);}
+.skillhub-list {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 36px;}
+.skillhub-entry {display:flex;align-items:flex-start;gap:14px;min-width:0;padding:22px 0;}
+.skillhub-icon {display:grid;place-items:center;flex-shrink:0;width:44px;height:44px;}
+.skillhub-entry-copy {min-width:0;flex:1;}
+.skillhub-entry h3 {font-size:var(--type-body);font-weight:500;margin:0 0 6px;}
+.skillhub-entry h3 button {border:0;background:none;color:var(--text);padding:0;text-align:left;cursor:pointer;overflow-wrap:anywhere;font:inherit;}
+.skillhub-entry-copy p {margin:0 0 8px;font-size:var(--type-ui);line-height:1.7;color:var(--muted);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;}
+.skillhub-entry-copy>span {font-size:var(--type-meta);color:var(--muted);overflow-wrap:anywhere;}
+.skillhub-entry-action {border:0;background:transparent;color:var(--text);display:grid;place-items:center;width:30px;height:30px;border-radius:7px;flex-shrink:0;cursor:pointer;}
+.skillhub-entry-action:hover {background:var(--raised);}
+.skillhub-loading {display:flex;align-items:center;justify-content:center;gap:9px;padding:24px 0;color:var(--muted);font-size:var(--type-ui);}
+.skillhub-error {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;color:var(--text);background:var(--panel);padding:12px 14px;border-radius:8px;font-size:var(--type-ui);overflow-wrap:anywhere;}
+.skillhub-error button {color:var(--text);background:transparent;border:1px solid var(--line);border-radius:6px;padding:6px 10px;cursor:pointer;flex-shrink:0;}
+.skillhub-more {display:flex;margin:16px auto;background:var(--panel);border-color:var(--line);color:var(--text);}
+.integration-dialog.skillhub-drawer {position:fixed;inset:0 0 0 auto;margin:0;border-radius:0;border:0;border-left:1px solid var(--line);width:min(570px,100vw);height:100%;max-height:100%;box-sizing:border-box;padding:28px;background:var(--bg);color:var(--text);}
+.integration-dialog.skillhub-drawer header {align-items:flex-start;gap:16px;margin-bottom:22px;}
+.integration-dialog.skillhub-drawer h2 {font-weight:500;overflow-wrap:anywhere;margin-top:8px;}
+.skillhub-detail-source {font-size:var(--type-meta);color:var(--muted);}
+.skillhub-detail-description {font-size:var(--type-ui);line-height:1.8;color:var(--muted);overflow-wrap:anywhere;}
+.skillhub-metadata {display:grid;grid-template-columns:70px minmax(0,1fr);gap:10px;margin:24px 0;font-size:var(--type-ui);}
+.skillhub-metadata dt {color:var(--muted);}
+.skillhub-metadata dd {margin:0;overflow-wrap:anywhere;}
+.skillhub-detail-tabs {margin:20px 0;}
+.integration-dialog.skillhub-drawer .skillhub-detail-tabs button {padding:8px 14px;color:var(--muted);border-radius:20px;}
+.integration-dialog.skillhub-drawer .skillhub-detail-tabs button[aria-selected=true] {background:var(--raised);color:var(--text);}
+.skillhub-markdown {font-size:var(--type-ui);line-height:1.8;overflow-wrap:anywhere;}
+.skillhub-markdown h3 {font-size:var(--type-body);font-weight:500;}
+.skillhub-markdown a {color:var(--accent);}
+.skillhub-markdown pre,.skillhub-instructions pre {white-space:pre-wrap;overflow-wrap:anywhere;background:var(--panel);color:var(--text);padding:14px;border-radius:8px;font:var(--type-meta)/1.8 ui-monospace,monospace;}
+.skillhub-files {list-style:none;padding:0;margin:18px 0;}
+.skillhub-files li {display:flex;align-items:center;gap:9px;font-size:var(--type-meta);padding:7px 0;}
+.skillhub-files li>span:first-of-type {flex:1;overflow-wrap:anywhere;min-width:0;}
+.skillhub-files li svg,.skillhub-files li>span:last-child {flex-shrink:0;color:var(--muted);}
+.skillhub-instructions {font-size:var(--type-ui);}
+.skillhub-instructions summary {cursor:pointer;}
+.integration-dialog.skillhub-drawer .skillhub-install-scope {margin:28px 0 12px;color:var(--text);}
+.integration-dialog.skillhub-drawer select {background:var(--panel);border-color:var(--line);color:var(--text);}
+.integration-dialog.skillhub-drawer footer {align-items:center;gap:18px;justify-content:space-between;}
+.skillhub-install-note {font-size:var(--type-meta);line-height:1.6;color:var(--muted);}
+@media(max-width:900px) {.skillhub-list,.skills-page .integration-grid {column-gap:20px;}.skillhub-entry {gap:10px;}.skillhub-icon {width:36px;height:36px;}}
+@media(max-width:640px) {.skillhub-list,.skills-page .integration-grid {grid-template-columns:minmax(0,1fr);}.integration-dialog.skillhub-drawer {padding:20px;}.integration-dialog.skillhub-drawer footer {flex-wrap:wrap;}.skillhub-categories {gap:3px;}.skillhub-categories button {font-size:12px;padding:7px 8px;}}

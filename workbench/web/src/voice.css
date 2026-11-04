@@ -1,0 +1,36 @@
+.continuous-voice{min-width:0;max-width:100%;font-size:12px;line-height:1.5}
+.voice-session-control .voice-session-trigger{display:flex;align-items:center;justify-content:center;width:30px;height:30px;padding:5px;border-radius:7px;list-style:none;cursor:pointer;color:var(--muted)}
+.voice-session-control .voice-session-trigger::-webkit-details-marker{display:none}
+.voice-session-control .voice-session-trigger>span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.voice-session-control .voice-session-trigger:hover{background:var(--raised);color:var(--text)}
+.voice-session-control .voice-session-trigger[aria-disabled=true]{opacity:.45;cursor:default}
+.voice-session-control p{margin:6px 0;color:var(--muted);overflow-wrap:anywhere;white-space:pre-wrap}
+.voice-session-control button{font:inherit;cursor:pointer}
+.voice-session-control button:disabled{opacity:.45;cursor:default}
+.voice-session-control>.voice-session-card,.voice-session-control .voice-session-card{position:fixed;z-index:1001;width:min(360px,calc(100vw - 24px));padding:16px;overflow:auto;border:1px solid var(--line);border-radius:16px;background:var(--panel);color:var(--text);box-shadow:0 12px 36px #0003;margin:0}
+.voice-session-control .voice-session-heading{display:flex;align-items:center;gap:8px;margin-bottom:14px;color:var(--text)}
+.voice-session-control .voice-session-heading h3{font-size:14px;font-weight:550;margin:0;flex:1}
+.voice-session-control .voice-session-close{display:flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;margin:0;border:0;border-radius:7px;background:none;color:var(--muted)}
+.voice-session-control .voice-session-close:hover{background:var(--raised);color:var(--text)}
+.voice-session-control .voice-session-status{display:flex;align-items:center;justify-content:center;gap:8px;min-height:30px;margin:10px 0;color:var(--text);font-size:14px}
+.voice-session-control .voice-session-actions{display:flex;justify-content:center;gap:12px;padding:12px 0 15px}
+.voice-session-control .voice-session-action{display:flex;align-items:center;justify-content:center;flex:none;width:42px;height:42px;margin:0;padding:0;border:1px solid var(--line);border-radius:50%;background:var(--raised);color:var(--text)}
+.voice-session-control .voice-session-action[aria-pressed=true]{background:var(--text);color:var(--bg)}
+.voice-session-control .voice-session-action.voice-session-end{border-color:transparent;background:#ce3a43;color:#fff}
+.voice-session-control .voice-session-action:hover{filter:brightness(1.1)}
+.voice-session-control .voice-session-notice{padding:5px 0 12px}
+.voice-session-control .voice-session-notice>div{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.voice-session-control .voice-session-notice button,.voice-session-control .voice-session-start{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:7px 11px;margin:0;border:1px solid var(--line);border-radius:8px;background:var(--raised);color:var(--text)}
+.voice-session-control .voice-session-start{width:100%;margin-bottom:12px}
+.voice-session-control .voice-session-details{margin-top:8px;border-top:1px solid var(--line);padding-top:10px;max-height:none;overflow:visible}
+.voice-session-control .voice-session-details>summary{padding:2px 0;color:var(--muted);font-size:12px;cursor:pointer}
+.voice-session-control .voice-session-details button{max-width:100%;margin:3px 6px 3px 0;border:1px solid var(--line);border-radius:7px;padding:5px 8px;background:var(--raised);color:var(--text);white-space:normal;text-align:left}
+.voice-session-control .voice-session-details label{display:flex;align-items:flex-start;gap:7px;margin:8px 0}
+.voice-session-control .voice-session-details input:not([type=checkbox]){min-width:0;width:100%;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--text);padding:5px}
+.voice-session-control .voice-session-details pre{max-width:100%;max-height:160px;overflow:auto;white-space:pre-wrap}
+.voice-session-control .voice-session-details strong{font-size:12px;color:var(--text)}
+.voice-session-control .voice-session-transcript{margin:12px 0;padding:10px;background:var(--raised);border-radius:8px}
+.voice-session-control .voice-session-diagnostic{font-size:11px}
+.voice-session-spinner{animation:voice-session-spin 1s linear infinite}
+@keyframes voice-session-spin{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.voice-session-spinner{animation:none}}

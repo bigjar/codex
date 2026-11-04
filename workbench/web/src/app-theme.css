@@ -1,0 +1,165 @@
+/* Shipped theme arithmetic and screenshot measurements:
+   analysis/visual-theme-20261102/report.md. Keep last in the entrypoint so
+   component imports cannot restore older palette literals. Inline user colors
+   remain authoritative; derived surfaces follow the selected background. */
+:root {
+  color-scheme:dark;
+  --bg:#181818;
+  --text:#dfdfdf;
+  --accent:#339cff;
+  --theme-ink:#fff;
+  --sidebar:color-mix(in srgb,var(--bg) 95.2%,var(--theme-ink));
+  --sidebar-hover:color-mix(in srgb,var(--theme-ink) 6.8%,transparent);
+  --panel:color-mix(in srgb,var(--bg) 91%,var(--theme-ink));
+  --raised:color-mix(in srgb,var(--bg) 93%,var(--theme-ink));
+  --composer-surface:color-mix(in srgb,var(--bg) 87.2%,var(--theme-ink));
+  --line:rgb(255 255 255 / 8.4%);
+  --muted:rgb(255 255 255 / 49.8%);
+  --secondary:rgb(255 255 255 / 71%);
+  --faint:rgb(255 255 255 / 36%);
+  --sidebar-material:linear-gradient(180deg,color-mix(in srgb,var(--sidebar) 77%,#10232c),var(--sidebar) 65%,color-mix(in srgb,var(--bg) 94.8%,var(--theme-ink)));
+  --rail-material:linear-gradient(180deg,#26343c,#343737 85%);
+  --user-message-surface:#173e76;
+  --user-message-text:#f5f6f7;
+  --action-blue:#2d68c7;
+  --diff-added:#40c977;
+  --diff-removed:#fa423e;
+  font-weight:430;
+}
+:root[data-theme=light] {
+  color-scheme:light;
+  --theme-ink:#1a1c1f;
+  --sidebar:color-mix(in srgb,var(--bg) 96%,var(--theme-ink));
+  --sidebar-hover:rgb(26 28 31 / 6%);
+  --panel:var(--bg);
+  --raised:color-mix(in srgb,var(--bg) 96%,var(--theme-ink));
+  --composer-surface:var(--bg);
+  --line:rgb(26 28 31 / 7.8%);
+  --muted:rgb(26 28 31 / 49.5%);
+  --secondary:rgb(26 28 31 / 69.5%);
+  --faint:rgb(26 28 31 / 38%);
+  --sidebar-material:linear-gradient(180deg,color-mix(in srgb,var(--sidebar) 94%,#d9e5ec),var(--sidebar));
+  --rail-material:linear-gradient(180deg,#e3e9ed,#eaeaea);
+  --user-message-surface:#e3edfb;
+  --user-message-text:#173e76;
+  --diff-added:#00a240;
+  --diff-removed:#ba2623;
+}
+.app-shell {background:var(--bg);}
+.app-shell:before {background:var(--sidebar-material);}
+.navigation-rail {background:var(--rail-material);}
+.navigation-rail button {color:var(--muted);}
+.navigation-rail button:hover,.navigation-rail button[aria-current=page] {background:var(--sidebar-hover);color:var(--text);}
+.sidebar,:root[data-theme=light] .sidebar {background:transparent;}
+.sidebar-header,.project-heading button,.thread-row {color:var(--text);}
+.workspace-switcher {font-weight:550;}
+.thread-row {font-size:14px;}
+.thread-row--active,.thread-row--active:hover,.thread-row:hover {background:var(--sidebar-hover);color:var(--text);}
+.thread-item--active,.thread-item--active:hover {background:var(--sidebar-hover);}
+:root[data-theme=light] .thread-item .thread-row,:root[data-theme=light] .thread-item .thread-row:hover {background:transparent;}
+.sidebar-section-label,.project-group-label,.show-project-threads {color:var(--muted);}
+.sidebar-resizer:after {background:var(--line);}
+.workspace-header strong {color:var(--text);}
+.workspace-header svg,.workspace-header .workspace-project-context span {color:inherit;}
+.workspace-surface,.workspace-body,.conversation {background:var(--bg);}
+.conversation-content,:root[data-theme=light] .conversation-content {--chat-secondary:var(--secondary);--chat-muted:var(--muted);--chat-line:var(--line);font-weight:430;}
+.user-message-bubble,:root[data-theme=light] .user-message-bubble {background:var(--user-message-surface);color:var(--user-message-text);}
+.composer,:root[data-theme=light] .composer {
+  position:relative;
+  background:var(--composer-surface);
+  border:0;
+  border-radius:22px;
+  padding-top:14px;
+  box-shadow:inset 0 0 0 1px var(--line),0 1px 2px #00000008;
+}
+.composer:focus-within,:root[data-theme=light] .composer:focus-within {box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--theme-ink) 16%,transparent),0 1px 2px #00000008;}
+.composer .composer-context {height:24px;padding:6px 12px 0;font-size:11px;}
+.composer textarea {height:44px;min-height:44px;max-height:25dvh;padding:0 12px;margin-bottom:4px;line-height:20px;color:var(--text);}
+:root[data-theme=light] .composer textarea {background:transparent!important;}
+.composer textarea::placeholder {color:var(--faint);opacity:1;}
+.composer .composer-toolbar {height:36px;padding:0 8px 8px;gap:8px;}
+.composer .composer-tools {flex:0 1 auto;gap:4px;}
+.composer .composer-submit-group {flex:0 1 auto;min-width:0;max-width:72%;margin-left:auto;gap:4px;}
+.composer .composer-submit-group>.model-button {flex:0 1 auto;min-width:28px;max-width:240px;font-size:14px;line-height:20px;color:var(--text);overflow:hidden;}
+.composer .model-button .model-name {color:inherit;}
+.composer .tool-button,.composer .dictation-trigger {color:var(--text);}
+.composer .continuous-voice {flex-shrink:0;}
+.composer .permission-trigger {font-size:14px;line-height:20px;color:var(--secondary);}
+.composer .permission-trigger--full-access {color:#f87936;}
+.composer .tool-button,.composer .model-button,.composer .mode-button,
+.composer .dictation-trigger,.composer .continuous-voice>details>summary {height:28px;min-height:28px;}
+.composer .submit-button {width:28px;height:28px;background:var(--action-blue);color:#fff;}
+.composer .submit-button:disabled {opacity:1;background:color-mix(in srgb,var(--theme-ink) 9%,transparent);color:var(--faint);}
+.composer .draft-status--quiet {position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;}
+.chat-context-card {background:var(--panel);color:var(--text);box-shadow:0 8px 28px #00000010;}
+.chat-context-card>header {font-size:13px;}
+.chat-context-changes {border-bottom:1px solid var(--line);padding-bottom:12px;margin-bottom:10px;}
+.chat-context-section {margin-top:16px;}
+.chat-context-add {color:var(--diff-added);}
+.chat-context-delete {color:var(--diff-removed);}
+.surface-dialog,.interaction-menu {background:var(--panel);border-color:var(--line);color:var(--text);}
+.settings-sidebar {background:var(--sidebar);}
+.nexus-settings-page,.settings-main {background:var(--bg);}
+/* Verified Electron sidebar-navigation tokens: 30px rows, 1px item gaps,
+   8px row padding and 32px label inset. Browser's 36px branch is separate. */
+.sidebar .thread-item,.sidebar .thread-row,.sidebar .project-heading,
+.sidebar .project-heading button:first-child,.sidebar .new-thread {height:30px;min-height:30px;}
+.sidebar .thread-row,.sidebar .project-heading button:first-child,.sidebar .new-thread {font-weight:430;line-height:21px;}
+.sidebar .thread-row {padding-left:32px;}
+.sidebar .project-heading button:first-child {padding-left:8px;gap:8px;}
+.sidebar .project-heading button:first-child>svg:nth-child(2) {width:16px;height:16px;}
+.sidebar .project-heading button:first-child>svg:first-child {left:8px;width:16px;height:16px;}
+.sidebar .project-heading:hover button:first-child>svg:nth-child(2),
+.sidebar .project-heading:focus-within button:first-child>svg:nth-child(2) {opacity:0;}
+.sidebar .new-chat-actions {margin:4px 0 16px;}
+.sidebar .new-thread {padding-left:8px;}
+.sidebar .thread-list>section {margin:0 0 16px;}
+.sidebar .thread-list .sidebar-project-group {margin:0;}
+.sidebar .sidebar-project-group+.sidebar-project-group {margin-top:1px;}
+.sidebar .project-thread-list:not([hidden]):not(:empty) {display:flex;flex-direction:column;gap:1px;padding-top:2px;padding-bottom:8px;}
+.sidebar .thread-list>section>.thread-item+.thread-item {margin-top:1px;}
+.sidebar .sidebar-section-label {height:30px;font-size:13px;line-height:18px;font-weight:430;}
+.sidebar .thread-list>section>h2 {margin:0;padding:6px 8px;font-size:13px;line-height:18px;font-weight:430;}
+.sidebar .show-project-threads {text-align:left;height:30px;padding:0 8px 0 32px;font-size:13px;line-height:18px;}
+.sidebar .archived-thread-list {margin-left:0;}
+.sidebar .archived-thread-list>summary {padding-left:32px;}
+.sidebar .thread-item-actions button {height:26px;}
+.composer:has(.attachment-list) {padding-top:0;}
+.composer .attachment-editor--compact:has(.attachment-list) {padding:8px 8px 6px;}
+@media(min-width:821px) {
+  /* The same project action already exists in the native chat header. */
+  .composer .composer-context {display:none;}
+}
+@media(max-width:560px) {
+  .composer .composer-submit-group {max-width:calc(100% - 76px);gap:2px;}
+  .composer .composer-submit-group>.model-button {max-width:150px;}
+  .composer:has(.composer-followup) .model-button {max-width:74px;}
+}
+@media(max-width:360px) {
+  .composer .composer-toolbar {gap:4px;padding-inline:6px;}
+  .composer .composer-tools .tool-button {width:24px;}
+  .composer .permission-trigger {padding-inline:4px;gap:3px;}
+  .composer .permission-trigger>svg:last-child:not(:first-child) {display:none;}
+  .composer .composer-submit-group {max-width:calc(100% - 58px);gap:2px;}
+  .composer .composer-submit-group>.model-button {min-width:20px;width:20px;padding-inline:4px;}
+  .composer .composer-submit-group>.model-button .model-name {display:none;}
+  .composer .dictation-trigger,.composer .continuous-voice>details>summary,
+  .composer .composer-followup {width:24px;height:28px;padding:3px;}
+}
+/* A dragged sidebar or file pane can make the editor narrow in a wide window. */
+.composer-wrap {container-type:inline-size;}
+@container (max-width:500px) {
+  .composer .composer-followup {width:28px;height:28px;padding:5px;font-size:0;flex:none;}
+  .composer .composer-followup span {display:none;}
+  .composer .permission-trigger {font-size:12px;gap:3px;padding-inline:4px;}
+}
+@container (max-width:360px) {
+  .composer .composer-toolbar {gap:4px;padding-inline:6px;}
+  .composer .composer-tools .tool-button {width:24px;}
+  .composer .permission-trigger>svg:last-child:not(:first-child) {display:none;}
+  .composer .composer-submit-group {max-width:calc(100% - 58px);gap:2px;}
+  .composer .composer-submit-group>.model-button {min-width:20px;width:20px;padding-inline:4px;}
+  .composer .composer-submit-group>.model-button .model-name {display:none;}
+  .composer .dictation-trigger,.composer .continuous-voice>details>summary,
+  .composer .composer-followup {width:24px;height:28px;padding:3px;}
+}
