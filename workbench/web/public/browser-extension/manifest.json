@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "NEXUS Workbench Tab Bridge",
+  "version": "0.1.0",
+  "minimum_chrome_version": "125",
+  "description": "Share one explicitly selected tab with your local NEXUS Workbench.",
+  "permissions": ["debugger", "activeTab"],
+  "background": {"service_worker": "worker.js", "type": "module"},
+  "action": {"default_popup": "popup.html", "default_title": "连接 NEXUS Workbench"},
+  "content_security_policy": {"extension_pages": "script-src 'self'; object-src 'none'; connect-src ws://127.0.0.1:*"}
+}

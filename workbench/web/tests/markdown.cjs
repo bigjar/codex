@@ -1,3 +1,4 @@
+const draftFixture=require('./draft-fixture.cjs')()
 const { chromium } = require('playwright')
 const assert = require('node:assert/strict')
 const content = [
@@ -19,11 +20,13 @@ const content = [
       window.fetch=(input,init)=>{
         if(input==='/api/runs/stream') return Promise.resolve(new Response(new ReadableStream({start(controller){
           controller.enqueue(new TextEncoder().encode(JSON.stringify({kind:'model_delta',text:'## 实时标题\n\n**实时粗体**\n\n```go\npartial()'})+'\n'))
-        }}),{headers:{'Content-Type':'application/x-ndjson'}}))
+        }}),{headers:{'Content-Type':'application/x-ndjson','X-Workbench-Run-Id':'markdown-run'}}))
         return original(input,init)
       }
     })
     await page.route('**/api/**', async route=>{
+ if(await draftFixture(route))return
+
       const url=new URL(route.request().url()); let data={}
       if(url.pathname==='/api/threads') data={threads:[{id:'markdown-fixture',title:'Markdown 渲染验收',workspace_id:'default'}]}
       else if(url.pathname==='/api/threads/markdown-fixture') data={thread:{id:'markdown-fixture',title:'Markdown 渲染验收'},messages:[{id:1,role:'assistant',content}],memory:{summary_count:0},run_options:{workspace_id:'default',isolation:'shared',review:false,acceptance:[]}}
@@ -76,6 +79,7 @@ const content = [
     await page.getByRole('button',{name:'发送任务'}).click()
     const live=page.locator('.assistant-message--live .markdown-message')
     await live.locator('h2').waitFor()
+    await page.waitForFunction(()=>document.querySelector('textarea[aria-label="描述你想完成的任务"]')?.value==='')
     assert.equal(await input.inputValue(),'')
     assert.equal(await inputHeight(),emptyHeight,'sent drafts restore the small input height')
     assert.equal(await page.getByRole('button',{name:'停止任务'}).isVisible(),true)

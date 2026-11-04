@@ -1,0 +1,12 @@
+// The browser holds media tracks; the native host records which exact renderer
+// owns a verified backend lease. A destroyed renderer cannot retain microphone
+// tracks, so its same-generation lease may be explicitly released by the host.
+class DesktopVoiceOwner{
+ constructor(fetch){this.fetch=fetch;this.entries=new Map();this.pending=new Map()}
+ async operation(body){const response=await this.fetch('/api/runtime/voice-lease',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(5000)});if(!response.ok)throw Error('语音所有权核对失败');return response.json()}
+ async register(owner,value){for(const key of ['instance_id','generation','lease_token'])if(typeof value?.[key]!=='string'||!value[key]||value[key].length>300)throw Error('语音窗口身份无效');const token={owner,generation:value.generation};this.pending.set(value.instance_id,token);const checked=await this.operation({...value,action:'verify'});if(owner.isDestroyed()){await this.operation({...value,action:'release'}).catch(()=>{});throw Error('语音窗口已关闭')}if(this.pending.get(value.instance_id)!==token)throw Error('语音窗口登记已取消');this.pending.delete(value.instance_id);if(checked.lease?.instance_id!==value.instance_id||checked.lease.generation!==value.generation)throw Error('语音代次已变化');this.entries.set(value.instance_id,{owner,proof:{instance_id:value.instance_id,generation:value.generation,lease_token:value.lease_token},lease:checked.lease});return checked}
+ unregister(owner,value){const pending=this.pending.get(value?.instance_id);if(pending?.owner===owner&&pending.generation===value.generation)this.pending.delete(value.instance_id);const entry=this.entries.get(value?.instance_id);if(entry?.owner===owner&&entry.proof.generation===value.generation)this.entries.delete(value.instance_id)}
+ stop(instance){const entry=this.entries.get(instance);if(!entry||entry.owner.isDestroyed())return{requested:false};entry.owner.send('desktop:voice-stop',{instance_id:instance,generation:entry.proof.generation});return{requested:true,thread_id:entry.lease.thread_id}}
+ async clear(owner){for(const[key,pending]of this.pending)if(pending.owner===owner)this.pending.delete(key);for(const [key,entry]of this.entries){if(entry.owner!==owner)continue;this.entries.delete(key);try{await this.operation({...entry.proof,action:'release'})}catch{ /* Backend receipt remains locked until explicit inspection. */ }}}
+}
+module.exports={DesktopVoiceOwner}

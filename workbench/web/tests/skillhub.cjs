@@ -1,0 +1,46 @@
+// Production UI + real Rust adapter + loopback upstream, disposable data only.
+const {chromium}=require('playwright'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path')
+;(async()=>{
+ const base=process.env.TEST_BASE_URL,upstream=process.env.TEST_SKILLHUB_ORIGIN;if(!base||!upstream)throw Error('Use tests/run.cjs skillhub')
+ const browser=await chromium.launch({headless:true,...(process.env.CHROME_PATH?{executablePath:process.env.CHROME_PATH}:{})})
+ try{
+  const page=await browser.newPage({viewport:{width:1440,height:1000}}),errors=[];page.on('pageerror',e=>errors.push(String(e)))
+  const api=async(route,method='GET',data)=>{const response=await page.request.fetch(base+'/api/integrations'+route,{method,...(data?{data}:{})});const value=await response.json();assert.equal(response.ok(),true,JSON.stringify(value));return value}
+  const control=failCatalog=>page.request.post(upstream+'/__fixture/state',{data:{failCatalog}})
+  const search=page.getByRole('textbox',{name:'搜索扩展',exact:true}),card=name=>page.locator('.integration-card').filter({has:page.getByRole('heading',{name,exact:true})})
+  const screenshot=async name=>{if(process.env.SKILLHUB_SCREENSHOTS){fs.mkdirSync(process.env.SKILLHUB_SCREENSHOTS,{recursive:true});await page.screenshot({path:path.join(process.env.SKILLHUB_SCREENSHOTS,name+'.png'),fullPage:true})}}
+  await page.goto(base,{waitUntil:'networkidle'});await page.getByLabel('描述你想完成的任务').fill('保留技能页切换前的草稿')
+  await page.getByRole('navigation',{name:'扩展管理'}).getByRole('button',{name:'插件',exact:true}).click()
+  if(await page.getByRole('button',{name:'显示侧边栏',exact:true}).count())await page.getByRole('button',{name:'显示侧边栏',exact:true}).click()
+  await page.locator('.sidebar').getByRole('navigation',{name:'自定义',exact:true}).getByRole('button',{name:'技能',exact:true}).click()
+  await page.locator('.skillhub-entry').first().waitFor();assert.equal(await page.locator('.skillhub-entry').count(),24);await screenshot('discover-dark')
+  await page.getByRole('button',{name:'加载更多',exact:true}).click();await page.getByRole('button',{name:'下一页技能',exact:true}).waitFor();assert.equal(await page.locator('.skillhub-entry').count(),25)
+  await page.getByRole('button',{name:'开发编程',exact:true}).click();await page.getByRole('button',{name:'开发技能',exact:true}).waitFor();assert.equal(await page.locator('.skillhub-entry').count(),1)
+  await page.getByRole('button',{name:'全部',exact:true}).click()
+  const stale=page.waitForRequest(r=>r.url().includes('/skillhub/catalog?')&&new URL(r.url()).searchParams.get('query')==='stale');await search.fill('stale');await stale;await search.fill('fresh');await page.getByRole('button',{name:'当前搜索结果',exact:true}).waitFor()
+  await page.waitForTimeout(1400);assert.equal(await page.getByRole('button',{name:'过期搜索结果',exact:true}).count(),0)
+  await control(true);await search.fill('failure');await page.locator('.skillhub-catalog [role=alert]').waitFor();await control(false);await page.locator('.skillhub-catalog [role=alert]').getByRole('button',{name:'重试'}).click();await page.getByRole('button',{name:'审查技能',exact:true}).waitFor()
+  await search.fill('missing');await page.getByText('没有匹配的技能，试试其他关键词或分类。',{exact:true}).waitFor();await search.fill('audit')
+  await page.getByRole('button',{name:'审查技能',exact:true}).click();const dialog=page.getByRole('dialog',{name:'审查技能',exact:true})
+  await dialog.getByText('Fixture publisher',{exact:true}).waitFor();await dialog.getByRole('tab',{name:'文件与说明'}).click();await dialog.getByLabel('技能包文件').getByText('scripts/helper.sh',{exact:true}).waitFor()
+  assert.equal((await api('/skills')).skills.some(s=>s.coordinate==='@demo/audit'),false);assert.equal(await dialog.locator('script').count(),0);await screenshot('detail-package')
+  await dialog.getByRole('button',{name:'安装',exact:true}).click();await card('审查技能').waitFor();await card('审查技能').getByRole('button',{name:'停用',exact:true}).click();await card('审查技能').getByText('已停用',{exact:true}).waitFor()
+  await card('审查技能').getByRole('button',{name:'启用',exact:true}).click();await card('审查技能').getByText('已启用',{exact:true}).waitFor();await screenshot('installed')
+  const saved=(await api('/skills')).skills.find(s=>s.coordinate==='@demo/audit');assert.equal(saved.source,'skillhub');assert.equal(saved.scope,'global');assert(saved.package.files.some(f=>f.path==='references/guide.md'))
+  await page.getByRole('tab',{name:'发现',exact:true}).click();await search.fill('audit');await page.getByRole('button',{name:'管理 审查技能',exact:true}).click();await card('审查技能').waitFor()
+  await page.getByRole('tab',{name:'发现',exact:true}).click();await page.getByRole('button',{name:'开发编程',exact:true}).click();await page.getByRole('button',{name:'开发技能',exact:true}).click();const projectDialog=page.getByRole('dialog',{name:'开发技能',exact:true})
+  await projectDialog.getByRole('button',{name:'查看并安装',exact:true}).click();await projectDialog.getByRole('button',{name:'安装',exact:true}).waitFor();await projectDialog.getByLabel('SkillHub 安装范围').selectOption('project');await projectDialog.getByRole('button',{name:'安装',exact:true}).click();await card('开发技能').waitFor()
+  assert.equal((await api('/skills')).skills.find(s=>s.coordinate==='@demo/developer').scope,'project')
+  await page.getByRole('tab',{name:'发现',exact:true}).click();await search.fill('audit');await page.getByRole('button',{name:'审查技能',exact:true}).waitFor()
+  await page.evaluate(()=>{const value=JSON.parse(localStorage.getItem('nexus:appearance:v1')||'{}');localStorage.setItem('nexus:appearance:v1',JSON.stringify({theme:'dark',accent:'#339cff',background:'',foreground:'',uiFont:'system-ui',codeFont:'ui-monospace',displayName:'Fixture',companion:'off',...value,theme:'light'}));window.dispatchEvent(new Event('nexus:appearance-changed'))});await page.waitForFunction(()=>document.documentElement.dataset.theme==='light');await screenshot('discover-light')
+  for(const width of [430,320]){
+   await page.setViewportSize({width,height:850});await page.locator('.sidebar').waitFor({state:'hidden'})
+   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+2),false)
+   await page.getByRole('button',{name:'审查技能',exact:true}).click();await dialog.getByRole('button',{name:'管理已安装技能',exact:true}).waitFor();assert.equal(await dialog.evaluate(n=>n.getBoundingClientRect().right>innerWidth+1),false);await dialog.getByText('正在读取技能详情…',{exact:true}).waitFor({state:'hidden'});await screenshot('detail-'+width);await page.keyboard.press('Escape')
+  }
+  await page.getByRole('tab',{name:/已安装/}).click();page.once('dialog',d=>d.accept());await card('审查技能').getByRole('button',{name:'移除',exact:true}).click();await card('审查技能').waitFor({state:'detached'});assert.equal((await api('/skills')).skills.some(s=>s.id===saved.id),false)
+  page.once('dialog',d=>d.accept());await card('开发技能').getByRole('button',{name:'移除',exact:true}).click();await card('开发技能').waitFor({state:'detached'})
+  await page.getByRole('button',{name:'返回对话',exact:true}).click();assert.equal(await page.getByLabel('描述你想完成的任务').inputValue(),'保留技能页切换前的草稿')
+  assert.deepEqual(errors,[]);console.log('PASS: real SkillHub adapter, pagination/category/search/races/error/retry, ZIP preview/install, global/project scope, enable/disable/uninstall, resources, native themes and 430/320px drawers')
+ }finally{await browser.close()}
+})().catch(error=>{console.error(error);process.exitCode=1})

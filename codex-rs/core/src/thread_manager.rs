@@ -421,6 +421,8 @@ pub(crate) struct ResumeThreadWithHistoryOptions {
 /// `Arc` reference that can be downgraded to by `LocalAgentControl` while preventing every single
 /// function to require an `Arc<&Self>`.
 pub(crate) struct ThreadManagerState {
+    start_initializer:
+        Option<Arc<dyn Fn(&mut StartThreadOptions) -> CodexResult<()> + Send + Sync>>,
     // Eviction updates this registry and residency together, locking the registry first.
     pub(crate) threads: Arc<RwLock<HashMap<ThreadId, Arc<CodexThread>>>>,
     shared_thread_instructions: shared_instructions::SharedThreadInstructionsProviders,
@@ -588,6 +590,7 @@ impl ThreadManager {
             };
         Self {
             state: Arc::new(ThreadManagerState {
+                start_initializer: None,
                 threads: Arc::new(RwLock::new(HashMap::new())),
                 shared_thread_instructions: Default::default(),
                 thread_created_tx,
@@ -617,6 +620,19 @@ impl ThreadManager {
             }),
             _test_codex_home_guard: None,
         }
+    }
+
+    /// Install host startup attachments before any thread, resume or child starts.
+    /// Parent capability ceilings are intersected after this callback.
+    pub fn with_start_initializer(
+        mut self,
+        initializer: Arc<dyn Fn(&mut StartThreadOptions) -> CodexResult<()> + Send + Sync>,
+    ) -> Self {
+        let Some(state) = Arc::get_mut(&mut self.state) else {
+            unreachable!("start initializer must be installed before sharing the manager");
+        };
+        state.start_initializer = Some(initializer);
+        self
     }
 
     /// Generate every new thread identifier with the caller-provided factory.
@@ -777,6 +793,7 @@ impl ThreadManager {
         Self {
             state: Arc::new(ThreadManagerState {
                 threads: Arc::new(RwLock::new(HashMap::new())),
+                start_initializer: None,
                 shared_thread_instructions: Default::default(),
                 thread_created_tx,
                 thread_id_generator: default_thread_id_generator(),
@@ -2065,6 +2082,49 @@ impl ThreadManagerState {
 
     /// Spawn a new thread with optional history and register it with the manager.
     async fn spawn_thread(&self, mut request: ThreadSpawnRequest) -> CodexResult<NewThread> {
+        if let Some(initializer) = &self.start_initializer {
+            initializer(&mut request.options)?;
+        }
+        // Host tool ceilings must survive native delegation and cold child reload.
+        // Ordinary Codex threads have no ceiling, preserving their default tools.
+        if matches!(
+            &request.options.session_source,
+            Some(SessionSource::SubAgent(
+                codex_protocol::protocol::SubAgentSource::ThreadSpawn { .. }
+            ))
+        ) && let Some(parent_id) = request.parent_thread_id
+        {
+            let parent = self.get_thread(parent_id).await?;
+            let parent_policy = parent.session.tool_policy.as_ref();
+            if let Some(allowed) = &parent_policy.allowed_tools {
+                let mut policy = request
+                    .options
+                    .thread_extension_init
+                    .get::<codex_extension_api::ToolPolicy>()
+                    .map(|policy| policy.as_ref().clone())
+                    .unwrap_or_default();
+                policy.allowed_tools = Some(
+                    allowed
+                        .iter()
+                        .filter(|name| policy.allows(name))
+                        .cloned()
+                        .collect(),
+                );
+                policy.require_managed_sandbox |= parent_policy.require_managed_sandbox;
+                policy.require_unified_exec |= parent_policy.require_unified_exec;
+                policy.expose_additional_permissions &= parent_policy.expose_additional_permissions;
+                request.options.thread_extension_init.insert(policy);
+            }
+            if request
+                .options
+                .config
+                .features
+                .enabled(Feature::MultiAgentV2DynamicTools)
+                && request.options.dynamic_tools.is_empty()
+            {
+                request.options.dynamic_tools = parent.session.dynamic_tools().await;
+            }
+        }
         let runtime = request.agent_control.runtime().clone();
         let membership = runtime.admit_start()?;
         let owns_startup = request.startup.is_none();

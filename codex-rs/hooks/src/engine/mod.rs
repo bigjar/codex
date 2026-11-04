@@ -264,6 +264,50 @@ impl ClaudeHooksEngine {
         command_runtime: CommandHookRuntime,
         mcp_executor: Arc<dyn HookMcpExecutor>,
     ) -> Self {
+        Self::new_with_mode(
+            enabled,
+            bypass_hook_trust,
+            config_layer_stack,
+            plugin_hook_sources,
+            plugin_hook_load_warnings,
+            command_runtime,
+            mcp_executor,
+            discovery::DiscoveryMode::Runtime,
+        )
+    }
+
+    pub(crate) fn new_hosted(
+        enabled: bool,
+        bypass_hook_trust: bool,
+        config_layer_stack: Option<&ConfigLayerStack>,
+        plugin_hook_sources: Vec<PluginHookSource>,
+        plugin_hook_load_warnings: Vec<String>,
+        command_runtime: CommandHookRuntime,
+        mcp_executor: Arc<dyn HookMcpExecutor>,
+    ) -> Self {
+        Self::new_with_mode(
+            enabled,
+            bypass_hook_trust,
+            config_layer_stack,
+            plugin_hook_sources,
+            plugin_hook_load_warnings,
+            command_runtime,
+            mcp_executor,
+            discovery::DiscoveryMode::Hosted,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_mode(
+        enabled: bool,
+        bypass_hook_trust: bool,
+        config_layer_stack: Option<&ConfigLayerStack>,
+        plugin_hook_sources: Vec<PluginHookSource>,
+        plugin_hook_load_warnings: Vec<String>,
+        command_runtime: CommandHookRuntime,
+        mcp_executor: Arc<dyn HookMcpExecutor>,
+        mode: discovery::DiscoveryMode,
+    ) -> Self {
         if !enabled && plugin_hook_sources.is_empty() {
             return Self {
                 handlers: Arc::default(),
@@ -280,7 +324,7 @@ impl ClaudeHooksEngine {
             plugin_hook_sources,
             plugin_hook_load_warnings,
             bypass_hook_trust,
-            discovery::DiscoveryMode::Runtime,
+            mode,
         );
         if !enabled {
             discovered.handlers.retain(|handler| handler.builtin);

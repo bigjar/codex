@@ -18,6 +18,11 @@ export function eventRows(events: RunEvent[], prefix: string, offset: number): R
       const text = related.filter(item => item.kind === 'model_delta').map(item => item.text ?? '').join('')
       const label = ({summary: '摘要', review: '审查', research: '研究', code: '代码', tests: '测试'} as Record<string, string>)[event.role ?? ''] ?? '子任务'
       rows.push({...base, lane: 1, label, text: `${label} · ${event.model_name ?? ''} · ${text || (end ? end.status === 'completed' ? '已完成' : '未完成' : stopped ? '已停止' : '生成中')}`, detail: `${text}\n\n${json(event)}\n${json(related.find(item => item.kind === 'model_usage') ?? {})}`, duration: end?.at_ms !== undefined && event.at_ms !== undefined ? end.at_ms - event.at_ms : undefined})
+    } else if (event.kind === 'assistant_message_started' || event.kind === 'assistant_message_completed' && !events.some(item=>item.kind==='assistant_message_started' && item.item_id===event.item_id && item.turn_id===event.turn_id)) {
+      const related=events.filter(item=>item.item_id===event.item_id && item.turn_id===event.turn_id && item.source_run_id===event.source_run_id)
+      const end=related.find(item=>item.kind==='assistant_message_completed')
+      const text=end?.text ?? related.filter(item=>item.kind==='assistant_message_delta').map(item=>item.text ?? '').join('')
+      if(text)rows.push({...base,lane:1,label:'助手',text,detail:text,duration:end?.at_ms!==undefined&&event.at_ms!==undefined?end.at_ms-event.at_ms:undefined})
     } else if (event.kind === 'model_usage') {
       const usage = event.usage ?? {}
       rows.push({...base, lane: 0, label: '用量', text: `${event.role ?? 'main'} · 输入 ${usage.prompt_tokens ?? 0} / 输出 ${usage.completion_tokens ?? 0} / 估算 ${usage.estimated_tokens ?? 0} tokens`, detail: json(event)})
@@ -33,6 +38,19 @@ export function eventRows(events: RunEvent[], prefix: string, offset: number): R
     } else if (event.kind === 'agent_round_started') {
       const end = events.find((item) => item.kind === 'agent_decision' && item.round === event.round)
       rows.push({ ...base, lane: 1, label: '模型', text: `第 ${event.round} 轮 · ${end ? end.decision === 'answer' ? '生成回答' : `调用 ${end.tool_count ?? 0} 个工具` : stopped ? '执行已停止' : '正在生成'}`, detail: json(end ?? event), duration: end?.at_ms !== undefined && event.at_ms !== undefined ? end.at_ms - event.at_ms : undefined })
+    } else if (event.kind === 'plugin_hook_model') {
+      if(events.slice(0,index).some(e=>e.evaluation_id===event.evaluation_id&&e.kind==='plugin_hook_model'))continue
+      const related=events.filter(e=>e.evaluation_id===event.evaluation_id&&e.kind==='plugin_hook_model'),last=related.at(-1)??event
+      rows.push({...base,lane:1,label:'模型检查',text:last.message??'插件模型检查',detail:json(related),error:!['pending','running','completed'].includes(last.status??'')})
+    } else if (event.kind === 'plugin_hook_async') {
+      if(events.slice(0,index).some(e=>e.hook_job_id===event.hook_job_id))continue
+      const related=events.filter(e=>e.hook_job_id===event.hook_job_id),last=related.at(-1)??event
+      rows.push({...base,lane:2,label:'后台检查',text:last.message??'后台插件检查',detail:json(related),error:!['scheduled','running','completed'].includes(last.status??'')})
+    } else if (event.kind === 'plugin_hook_lifecycle') {
+      if(event.phase_id && events.slice(0,index).some(e=>e.kind==='plugin_hook_lifecycle'&&e.phase_id===event.phase_id))continue
+      const related=event.phase_id?events.filter(e=>e.kind==='plugin_hook_lifecycle'&&e.phase_id===event.phase_id):[event],last=related.at(-1)??event
+      const interrupted=last.status==='running'&&stopped
+      rows.push({...base,lane:0,label:'插件检查',text:interrupted?`插件 ${event.event_name??''} 检查已中断`:last.message??'插件生命周期检查',detail:json(related),error:interrupted||['failed','interrupted','blocked'].includes(last.status??'')})
     } else if (['note', 'context_loaded', 'memory_summary', 'error', 'plan_update', 'approval_required', 'approval_resolved', 'user_question_required'].includes(event.kind)) {
       const assistant = event.kind === 'note'
       const text = event.text ?? event.message ?? (event.kind === 'context_loaded' ? `恢复 ${event.context_messages ?? 0} 条上下文消息` : event.kind === 'memory_summary' ? '上下文已压缩' : event.kind === 'plan_update' ? '更新任务计划' : event.kind === 'approval_required' ? `等待批准：${event.summary ?? event.tool}` : event.kind === 'approval_resolved' ? event.approved ? '已批准' : '已拒绝' : '等待用户回答')

@@ -17,7 +17,8 @@ pub(crate) fn compute_source_filters(
     let requires_post_filter = source_kinds.iter().any(|kind| {
         matches!(
             kind,
-            ThreadSourceKind::Exec
+            ThreadSourceKind::Custom
+                | ThreadSourceKind::Exec
                 | ThreadSourceKind::AppServer
                 | ThreadSourceKind::SubAgent
                 | ThreadSourceKind::SubAgentReview
@@ -36,7 +37,8 @@ pub(crate) fn compute_source_filters(
             .filter_map(|kind| match kind {
                 ThreadSourceKind::Cli => Some(CoreSessionSource::Cli),
                 ThreadSourceKind::VsCode => Some(CoreSessionSource::VSCode),
-                ThreadSourceKind::Exec
+                ThreadSourceKind::Custom
+                | ThreadSourceKind::Exec
                 | ThreadSourceKind::AppServer
                 | ThreadSourceKind::SubAgent
                 | ThreadSourceKind::SubAgentReview
@@ -52,6 +54,7 @@ pub(crate) fn compute_source_filters(
 
 pub(crate) fn source_kind_matches(source: &CoreSessionSource, filter: &[ThreadSourceKind]) -> bool {
     filter.iter().any(|kind| match kind {
+        ThreadSourceKind::Custom => matches!(source, CoreSessionSource::Custom(_)),
         ThreadSourceKind::Cli => matches!(source, CoreSessionSource::Cli),
         ThreadSourceKind::VsCode => matches!(source, CoreSessionSource::VSCode),
         ThreadSourceKind::Exec => matches!(source, CoreSessionSource::Exec),
@@ -87,6 +90,24 @@ mod tests {
     use codex_protocol::ThreadId;
     use pretty_assertions::assert_eq;
     use uuid::Uuid;
+
+    #[test]
+    fn custom_sources_are_explicit_and_do_not_widen_default_filters() {
+        let custom = CoreSessionSource::Custom("nexus".into());
+        let (allowed, filter) = compute_source_filters(Some(vec![ThreadSourceKind::Custom]));
+        assert!(allowed.is_empty());
+        assert!(source_kind_matches(
+            &custom,
+            &filter.expect("explicit filter")
+        ));
+        assert!(!source_kind_matches(
+            &custom,
+            &[ThreadSourceKind::Unknown, ThreadSourceKind::Exec]
+        ));
+        let (defaults, filter) = compute_source_filters(None);
+        assert!(!defaults.contains(&custom));
+        assert!(filter.is_none());
+    }
 
     #[test]
     fn compute_source_filters_defaults_to_interactive_sources() {

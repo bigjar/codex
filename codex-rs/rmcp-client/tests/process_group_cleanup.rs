@@ -174,6 +174,15 @@ async fn shutdown_kills_initialized_stdio_server_with_in_flight_operation() -> R
 
     client.shutdown().await;
 
+    assert!(
+        !process_exists(server_pid),
+        "shutdown returned before reaping in-flight stdio server {server_pid}"
+    );
+    tokio::join!(client.shutdown(), client.shutdown());
+    assert!(
+        !process_exists(server_pid),
+        "repeated shutdown resurrected stdio server"
+    );
     wait_for_process_exit(server_pid).await?;
     let _ = tokio::time::timeout(Duration::from_secs(5), call_task).await?;
     Ok(())

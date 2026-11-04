@@ -1,0 +1,71 @@
+diff --git a/codex-rs/code-mode-protocol/src/host/host_tests.rs b/codex-rs/code-mode-protocol/src/host/host_tests.rs
+index 591b29e5d..b4e89f99c 100644
+--- a/codex-rs/code-mode-protocol/src/host/host_tests.rs
++++ b/codex-rs/code-mode-protocol/src/host/host_tests.rs
+@@ -37,6 +37,7 @@ use super::WireWaitOutcome;
+ use super::WireWaitRequest;
+ use crate::CodeModeSessionCellExecutionLimits;
+ use crate::ExecuteRequest;
++use crate::RuntimeResponse;
+ 
+ fn session_id() -> SessionId {
+     SessionId::new("session-1").expect("valid session ID")
+@@ -489,6 +490,7 @@ fn host_to_client_v1_variants_are_pinned() {
+                     cell_id: cell_id("missing-cell"),
+                     content_items: Vec::new(),
+                     error_text: Some("cell not found".to_string()),
++                    result_buffered_for_ns: None,
+                 }),
+             },
+             json!({
+@@ -845,3 +847,20 @@ fn every_nested_v1_object_rejects_unknown_fields() {
+         .is_err()
+     );
+ }
++
++#[test]
++fn installed_v1_result_accepts_only_the_additive_buffered_timing_field() {
++    let mut value = json!({"Result":{"cell_id":"cell-1","content_items":[],"error_text":null,"code_mode_host_duration_ns":1,"result_buffered_for_ns":0}});
++    let response: WireRuntimeResponse =
++        serde_json::from_value(value.clone()).expect("installed V1 optional timing");
++    let domain: RuntimeResponse = response.into();
++    assert!(matches!(
++        domain,
++        RuntimeResponse::Result {
++            error_text: None,
++            ..
++        }
++    ));
++    value["Result"]["unrecognized_execution_semantics"] = json!(true);
++    assert!(serde_json::from_value::<WireRuntimeResponse>(value).is_err());
++}
+diff --git a/codex-rs/code-mode-protocol/src/host/payload.rs b/codex-rs/code-mode-protocol/src/host/payload.rs
+index 869aeb4c6..77aea6f09 100644
+--- a/codex-rs/code-mode-protocol/src/host/payload.rs
++++ b/codex-rs/code-mode-protocol/src/host/payload.rs
+@@ -335,6 +335,9 @@ pub enum WireRuntimeResponse {
+         cell_id: WireCellId,
+         content_items: Vec<WireContentItem>,
+         error_text: Option<String>,
++        /// Additive V1 timing metadata emitted by installed host 0.165.
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        result_buffered_for_ns: Option<u64>,
+         code_mode_host_duration_ns: u64,
+     },
+ }
+@@ -385,6 +388,7 @@ impl TryFrom<RuntimeResponse> for WireRuntimeResponse {
+                     cell_id: cell_id.into(),
+                     content_items: content_items.into_iter().map(Into::into).collect(),
+                     error_text,
++                    result_buffered_for_ns: None,
+                     code_mode_host_duration_ns: u64::try_from(code_mode_host_duration.as_nanos())
+                         .unwrap_or(u64::MAX),
+                 }
+@@ -418,6 +422,7 @@ impl From<WireRuntimeResponse> for RuntimeResponse {
+                 cell_id,
+                 content_items,
+                 error_text,
++                result_buffered_for_ns: _,
+                 code_mode_host_duration_ns,
+             } => Self::Result {
+                 cell_id: cell_id.into(),

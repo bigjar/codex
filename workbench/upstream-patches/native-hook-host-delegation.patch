@@ -1,0 +1,392 @@
+diff --git a/codex-rs/core/src/session/session.rs b/codex-rs/core/src/session/session.rs
+index 05bc138da..2dbc4b73f 100644
+--- a/codex-rs/core/src/session/session.rs
++++ b/codex-rs/core/src/session/session.rs
+@@ -1632,14 +1632,19 @@ impl Session {
+                 &session_configuration.disabled_plugin_ids,
+             )
+             .await;
+-            let (hooks, async_hook_results) = Hooks::new(
+-                hooks_config,
+-                thread_id,
+-                Arc::new(CoreHookMcpExecutor {
+-                    runtime: Arc::clone(&mcp_runtime),
+-                    thread_id,
+-                }),
+-            )?;
++            let (hooks, async_hook_results) =
++                if let Some(host) = thread_extension_data.get::<codex_hooks::HostedHooks>() {
++                    host.build(thread_id)?
++                } else {
++                    Hooks::new(
++                        hooks_config,
++                        thread_id,
++                        Arc::new(CoreHookMcpExecutor {
++                            runtime: Arc::clone(&mcp_runtime),
++                            thread_id,
++                        }),
++                    )?
++                };
+             for warning in hooks.startup_warnings() {
+                 post_session_configured_events.push(Event {
+                     id: INITIAL_SUBMIT_ID.to_owned(),
+diff --git a/codex-rs/hooks/src/engine/discovery.rs b/codex-rs/hooks/src/engine/discovery.rs
+index b5b07e658..a90001d13 100644
+--- a/codex-rs/hooks/src/engine/discovery.rs
++++ b/codex-rs/hooks/src/engine/discovery.rs
+@@ -86,6 +86,7 @@ struct NormalizedHandler {
+ #[derive(Clone, Copy, PartialEq, Eq)]
+ pub(crate) enum DiscoveryMode {
+     Runtime,
++    Hosted,
+     Listing,
+ }
+ 
+@@ -502,7 +503,7 @@ fn append_hook_events(
+     }
+ 
+     for (event_name, groups) in hook_events.into_matcher_groups() {
+-        append_matcher_groups(
++        append_matcher_groups_with_mode(
+             handlers,
+             hook_entries,
+             warnings,
+@@ -510,10 +511,12 @@ fn append_hook_events(
+             &mut source,
+             event_name,
+             groups,
++            policy.mode,
+         );
+     }
+ }
+ 
++#[cfg(test)]
+ fn append_matcher_groups(
+     handlers: &mut Vec<ConfiguredHandler>,
+     hook_entries: &mut Vec<HookListEntry>,
+@@ -522,6 +525,29 @@ fn append_matcher_groups(
+     source: &mut HookHandlerSource<'_>,
+     event_name: codex_protocol::protocol::HookEventName,
+     groups: Vec<MatcherGroup>,
++) {
++    append_matcher_groups_with_mode(
++        handlers,
++        hook_entries,
++        warnings,
++        display_order,
++        source,
++        event_name,
++        groups,
++        DiscoveryMode::Runtime,
++    );
++}
++
++#[allow(clippy::too_many_arguments)]
++fn append_matcher_groups_with_mode(
++    handlers: &mut Vec<ConfiguredHandler>,
++    hook_entries: &mut Vec<HookListEntry>,
++    warnings: &mut Vec<String>,
++    display_order: &mut i64,
++    source: &mut HookHandlerSource<'_>,
++    event_name: codex_protocol::protocol::HookEventName,
++    groups: Vec<MatcherGroup>,
++    mode: DiscoveryMode,
+ ) {
+     for (group_index, group) in groups.into_iter().enumerate() {
+         let matcher = matcher_pattern_for_event(event_name, group.matcher.as_deref());
+@@ -627,7 +653,7 @@ fn append_matcher_groups(
+                     timeout_sec,
+                     status_message,
+                 } => {
+-                    if event_name == HookEventName::SessionEnd {
++                    if event_name == HookEventName::SessionEnd && mode != DiscoveryMode::Hosted {
+                         source.record_load_failure(
+                             format!(
+                                 "skipping MCP tool hook in {}: {} MCP hooks are not supported",
+diff --git a/codex-rs/hooks/src/engine/mcp_runner.rs b/codex-rs/hooks/src/engine/mcp_runner.rs
+index 2c3f26f85..62d80d17f 100644
+--- a/codex-rs/hooks/src/engine/mcp_runner.rs
++++ b/codex-rs/hooks/src/engine/mcp_runner.rs
+@@ -71,18 +71,21 @@ pub(crate) async fn run_mcp_tool(
+                 .extend(metadata.clone());
+         }
+         executor
+-            .execute(HookMcpCall {
+-                server: server.to_string(),
+-                tool: tool.to_string(),
+-                environment_id,
+-                metadata: call_metadata,
+-                input,
+-                timeout: if handler.plugin_trust.is_some() {
+-                    duration.saturating_sub(timeout_started.elapsed())
+-                } else {
+-                    Duration::from_secs(handler.timeout_sec)
++            .execute_event(
++                HookMcpCall {
++                    server: server.to_string(),
++                    tool: tool.to_string(),
++                    environment_id,
++                    metadata: call_metadata,
++                    input,
++                    timeout: if handler.plugin_trust.is_some() {
++                        duration.saturating_sub(timeout_started.elapsed())
++                    } else {
++                        Duration::from_secs(handler.timeout_sec)
++                    },
+                 },
+-            })
++                hook_event,
++            )
+             .await
+     }
+     .await;
+diff --git a/codex-rs/hooks/src/engine/mod.rs b/codex-rs/hooks/src/engine/mod.rs
+index f7bdc97d0..b3cb9417b 100644
+--- a/codex-rs/hooks/src/engine/mod.rs
++++ b/codex-rs/hooks/src/engine/mod.rs
+@@ -263,6 +263,50 @@ impl ClaudeHooksEngine {
+         plugin_hook_load_warnings: Vec<String>,
+         command_runtime: CommandHookRuntime,
+         mcp_executor: Arc<dyn HookMcpExecutor>,
++    ) -> Self {
++        Self::new_with_mode(
++            enabled,
++            bypass_hook_trust,
++            config_layer_stack,
++            plugin_hook_sources,
++            plugin_hook_load_warnings,
++            command_runtime,
++            mcp_executor,
++            discovery::DiscoveryMode::Runtime,
++        )
++    }
++
++    pub(crate) fn new_hosted(
++        enabled: bool,
++        bypass_hook_trust: bool,
++        config_layer_stack: Option<&ConfigLayerStack>,
++        plugin_hook_sources: Vec<PluginHookSource>,
++        plugin_hook_load_warnings: Vec<String>,
++        command_runtime: CommandHookRuntime,
++        mcp_executor: Arc<dyn HookMcpExecutor>,
++    ) -> Self {
++        Self::new_with_mode(
++            enabled,
++            bypass_hook_trust,
++            config_layer_stack,
++            plugin_hook_sources,
++            plugin_hook_load_warnings,
++            command_runtime,
++            mcp_executor,
++            discovery::DiscoveryMode::Hosted,
++        )
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    fn new_with_mode(
++        enabled: bool,
++        bypass_hook_trust: bool,
++        config_layer_stack: Option<&ConfigLayerStack>,
++        plugin_hook_sources: Vec<PluginHookSource>,
++        plugin_hook_load_warnings: Vec<String>,
++        command_runtime: CommandHookRuntime,
++        mcp_executor: Arc<dyn HookMcpExecutor>,
++        mode: discovery::DiscoveryMode,
+     ) -> Self {
+         if !enabled && plugin_hook_sources.is_empty() {
+             return Self {
+@@ -280,7 +324,7 @@ impl ClaudeHooksEngine {
+             plugin_hook_sources,
+             plugin_hook_load_warnings,
+             bypass_hook_trust,
+-            discovery::DiscoveryMode::Runtime,
++            mode,
+         );
+         if !enabled {
+             discovered.handlers.retain(|handler| handler.builtin);
+diff --git a/codex-rs/hooks/src/lib.rs b/codex-rs/hooks/src/lib.rs
+index 9e02b987f..ba559af6c 100644
+--- a/codex-rs/hooks/src/lib.rs
++++ b/codex-rs/hooks/src/lib.rs
+@@ -87,6 +87,7 @@ pub use mcp::HookMcpOutput;
+ pub use registry::HookListOutcome;
+ pub use registry::Hooks;
+ pub use registry::HooksConfig;
++pub use registry::HostedHooks;
+ pub use registry::list_hooks;
+ pub use schema::write_schema_fixtures;
+ pub use types::Hook;
+diff --git a/codex-rs/hooks/src/mcp.rs b/codex-rs/hooks/src/mcp.rs
+index ca95d7b0c..9ea8db5c1 100644
+--- a/codex-rs/hooks/src/mcp.rs
++++ b/codex-rs/hooks/src/mcp.rs
+@@ -25,6 +25,15 @@ pub struct HookMcpOutput {
+ ///
+ /// Implementations own server readiness, policy enforcement, timeout handling, and elicitation.
+ pub trait HookMcpExecutor: Send + Sync {
++    /// Optional event-aware host delegation; ordinary MCP implementations keep their wire unchanged.
++    fn execute_event(
++        &self,
++        call: HookMcpCall,
++        _event: Value,
++    ) -> BoxFuture<'_, anyhow::Result<HookMcpOutput>> {
++        self.execute(call)
++    }
++
+     /// Returns text that is interpreted using ordinary command-hook output semantics.
+     fn execute(&self, call: HookMcpCall) -> BoxFuture<'_, anyhow::Result<HookMcpOutput>>;
+ }
+diff --git a/codex-rs/hooks/src/registry.rs b/codex-rs/hooks/src/registry.rs
+index 6ae2b142a..7f6d0ef1b 100644
+--- a/codex-rs/hooks/src/registry.rs
++++ b/codex-rs/hooks/src/registry.rs
+@@ -65,6 +65,7 @@ pub struct Hooks {
+     // TODO: Once legacy `notify` is removed, capture this snapshot in `CommandHookRuntime::new`
+     // and remove the environment plumbing from `Hooks` and `from_config`.
+     environment: Arc<Vec<(OsString, OsString)>>,
++    hosted: bool,
+     after_agent: Arc<[Hook]>,
+     engine: ClaudeHooksEngine,
+     plugin_hook_sources: Arc<[PluginHookSource]>,
+@@ -78,12 +79,24 @@ impl Hooks {
+         config: HooksConfig,
+         thread_id: ThreadId,
+         mcp_executor: Arc<dyn HookMcpExecutor>,
++    ) -> anyhow::Result<(Self, Receiver<codex_protocol::protocol::HookCompletedEvent>)> {
++        Self::new_scoped(config, thread_id, mcp_executor, false)
++    }
++    fn new_scoped(
++        config: HooksConfig,
++        thread_id: ThreadId,
++        mcp_executor: Arc<dyn HookMcpExecutor>,
++        hosted: bool,
+     ) -> anyhow::Result<(Self, Receiver<codex_protocol::protocol::HookCompletedEvent>)> {
+         let (result_sender, result_receiver) = async_channel::unbounded();
+         let environment = Arc::new(std::env::vars_os().collect());
+-        let hooks = Self::from_config(config, mcp_executor, Arc::clone(&environment), |shell| {
+-            CommandHookRuntime::new(shell, environment, thread_id, result_sender)
+-        });
++        let hooks = Self::from_config(
++            config,
++            mcp_executor,
++            Arc::clone(&environment),
++            hosted,
++            |shell| CommandHookRuntime::new(shell, environment, thread_id, result_sender),
++        );
+         let required_load_errors = hooks.engine.required_load_errors();
+         if !required_load_errors.is_empty() {
+             anyhow::bail!(
+@@ -96,10 +109,14 @@ impl Hooks {
+ 
+     /// Preserve in-flight background hooks while applying a refreshed configuration.
+     pub fn reconfigured(&self, config: HooksConfig) -> Self {
++        if self.hosted {
++            return self.clone();
++        }
+         Self::from_config(
+             config,
+             Arc::clone(&self.engine.mcp_executor),
+             Arc::clone(&self.environment),
++            false,
+             |shell| self.engine.command_runtime.reconfigured(shell),
+         )
+     }
+@@ -130,6 +147,7 @@ impl Hooks {
+         config: HooksConfig,
+         mcp_executor: Arc<dyn HookMcpExecutor>,
+         environment: Arc<Vec<(OsString, OsString)>>,
++        hosted: bool,
+         build_runtime: impl FnOnce(CommandShell) -> CommandHookRuntime,
+     ) -> Self {
+         let after_agent = config
+@@ -142,7 +160,12 @@ impl Hooks {
+             program: config.shell_program.unwrap_or_default(),
+             args: config.shell_args,
+         });
+-        let engine = ClaudeHooksEngine::new(
++        let create = if hosted {
++            ClaudeHooksEngine::new_hosted
++        } else {
++            ClaudeHooksEngine::new
++        };
++        let engine = create(
+             config.feature_enabled,
+             config.bypass_hook_trust,
+             config.config_layer_stack.as_ref(),
+@@ -153,6 +176,7 @@ impl Hooks {
+         );
+         Self {
+             environment,
++            hosted,
+             after_agent,
+             engine,
+             plugin_hook_sources: config.plugin_hook_sources.into(),
+@@ -375,3 +399,68 @@ pub(crate) fn command_from_argv(
+     scrub_non_inheritable_env_vars(command.as_std_mut());
+     Some(command)
+ }
++
++/// Explicit process-local override supplied by a host through thread extension data.
++/// Never deserialized from project configuration or protocol requests.
++#[derive(Clone)]
++pub struct HostedHooks {
++    pub config: HooksConfig,
++    pub executor: Arc<dyn HookMcpExecutor>,
++}
++impl HostedHooks {
++    pub fn build(
++        &self,
++        thread_id: ThreadId,
++    ) -> anyhow::Result<(
++        Hooks,
++        Receiver<codex_protocol::protocol::HookCompletedEvent>,
++    )> {
++        anyhow::ensure!(
++            self.config.config_layer_stack.is_none() && self.config.legacy_notify_argv.is_none(),
++            "host hooks must be explicit delegates"
++        );
++        for source in &self.config.plugin_hook_sources {
++            for (_, groups) in source.hooks.clone().into_matcher_groups() {
++                anyhow::ensure!(
++                    groups
++                        .iter()
++                        .flat_map(|g| &g.hooks)
++                        .all(|h| matches!(h, codex_config::HookHandlerConfig::McpTool { .. })),
++                    "host hooks cannot spawn engine commands or evaluators"
++                );
++            }
++        }
++        let (hooks, events) = Hooks::new_scoped(
++            self.config.clone(),
++            thread_id,
++            Arc::new(HostedExecutor {
++                thread_id,
++                inner: self.executor.clone(),
++            }),
++            true,
++        )?;
++        Ok((hooks, events))
++    }
++}
++struct HostedExecutor {
++    thread_id: ThreadId,
++    inner: Arc<dyn HookMcpExecutor>,
++}
++impl HookMcpExecutor for HostedExecutor {
++    fn execute(
++        &self,
++        call: crate::HookMcpCall,
++    ) -> futures::future::BoxFuture<'_, anyhow::Result<crate::HookMcpOutput>> {
++        self.inner.execute(call)
++    }
++    fn execute_event(
++        &self,
++        mut call: crate::HookMcpCall,
++        event: serde_json::Value,
++    ) -> futures::future::BoxFuture<'_, anyhow::Result<crate::HookMcpOutput>> {
++        call.metadata
++            .get_or_insert_with(Default::default)
++            .insert("host_thread_id".into(), serde_json::json!(self.thread_id));
++        self.inner.execute_event(call, event)
++    }
++}

@@ -65,6 +65,7 @@ pub struct Hooks {
     // TODO: Once legacy `notify` is removed, capture this snapshot in `CommandHookRuntime::new`
     // and remove the environment plumbing from `Hooks` and `from_config`.
     environment: Arc<Vec<(OsString, OsString)>>,
+    hosted: bool,
     after_agent: Arc<[Hook]>,
     engine: ClaudeHooksEngine,
     plugin_hook_sources: Arc<[PluginHookSource]>,
@@ -79,11 +80,23 @@ impl Hooks {
         thread_id: ThreadId,
         mcp_executor: Arc<dyn HookMcpExecutor>,
     ) -> anyhow::Result<(Self, Receiver<codex_protocol::protocol::HookCompletedEvent>)> {
+        Self::new_scoped(config, thread_id, mcp_executor, false)
+    }
+    fn new_scoped(
+        config: HooksConfig,
+        thread_id: ThreadId,
+        mcp_executor: Arc<dyn HookMcpExecutor>,
+        hosted: bool,
+    ) -> anyhow::Result<(Self, Receiver<codex_protocol::protocol::HookCompletedEvent>)> {
         let (result_sender, result_receiver) = async_channel::unbounded();
         let environment = Arc::new(std::env::vars_os().collect());
-        let hooks = Self::from_config(config, mcp_executor, Arc::clone(&environment), |shell| {
-            CommandHookRuntime::new(shell, environment, thread_id, result_sender)
-        });
+        let hooks = Self::from_config(
+            config,
+            mcp_executor,
+            Arc::clone(&environment),
+            hosted,
+            |shell| CommandHookRuntime::new(shell, environment, thread_id, result_sender),
+        );
         let required_load_errors = hooks.engine.required_load_errors();
         if !required_load_errors.is_empty() {
             anyhow::bail!(
@@ -96,10 +109,14 @@ impl Hooks {
 
     /// Preserve in-flight background hooks while applying a refreshed configuration.
     pub fn reconfigured(&self, config: HooksConfig) -> Self {
+        if self.hosted {
+            return self.clone();
+        }
         Self::from_config(
             config,
             Arc::clone(&self.engine.mcp_executor),
             Arc::clone(&self.environment),
+            false,
             |shell| self.engine.command_runtime.reconfigured(shell),
         )
     }
@@ -130,6 +147,7 @@ impl Hooks {
         config: HooksConfig,
         mcp_executor: Arc<dyn HookMcpExecutor>,
         environment: Arc<Vec<(OsString, OsString)>>,
+        hosted: bool,
         build_runtime: impl FnOnce(CommandShell) -> CommandHookRuntime,
     ) -> Self {
         let after_agent = config
@@ -142,7 +160,12 @@ impl Hooks {
             program: config.shell_program.unwrap_or_default(),
             args: config.shell_args,
         });
-        let engine = ClaudeHooksEngine::new(
+        let create = if hosted {
+            ClaudeHooksEngine::new_hosted
+        } else {
+            ClaudeHooksEngine::new
+        };
+        let engine = create(
             config.feature_enabled,
             config.bypass_hook_trust,
             config.config_layer_stack.as_ref(),
@@ -153,6 +176,7 @@ impl Hooks {
         );
         Self {
             environment,
+            hosted,
             after_agent,
             engine,
             plugin_hook_sources: config.plugin_hook_sources.into(),
@@ -374,4 +398,69 @@ pub(crate) fn command_from_argv(
     command.envs(environment);
     scrub_non_inheritable_env_vars(command.as_std_mut());
     Some(command)
+}
+
+/// Explicit process-local override supplied by a host through thread extension data.
+/// Never deserialized from project configuration or protocol requests.
+#[derive(Clone)]
+pub struct HostedHooks {
+    pub config: HooksConfig,
+    pub executor: Arc<dyn HookMcpExecutor>,
+}
+impl HostedHooks {
+    pub fn build(
+        &self,
+        thread_id: ThreadId,
+    ) -> anyhow::Result<(
+        Hooks,
+        Receiver<codex_protocol::protocol::HookCompletedEvent>,
+    )> {
+        anyhow::ensure!(
+            self.config.config_layer_stack.is_none() && self.config.legacy_notify_argv.is_none(),
+            "host hooks must be explicit delegates"
+        );
+        for source in &self.config.plugin_hook_sources {
+            for (_, groups) in source.hooks.clone().into_matcher_groups() {
+                anyhow::ensure!(
+                    groups
+                        .iter()
+                        .flat_map(|g| &g.hooks)
+                        .all(|h| matches!(h, codex_config::HookHandlerConfig::McpTool { .. })),
+                    "host hooks cannot spawn engine commands or evaluators"
+                );
+            }
+        }
+        let (hooks, events) = Hooks::new_scoped(
+            self.config.clone(),
+            thread_id,
+            Arc::new(HostedExecutor {
+                thread_id,
+                inner: self.executor.clone(),
+            }),
+            true,
+        )?;
+        Ok((hooks, events))
+    }
+}
+struct HostedExecutor {
+    thread_id: ThreadId,
+    inner: Arc<dyn HookMcpExecutor>,
+}
+impl HookMcpExecutor for HostedExecutor {
+    fn execute(
+        &self,
+        call: crate::HookMcpCall,
+    ) -> futures::future::BoxFuture<'_, anyhow::Result<crate::HookMcpOutput>> {
+        self.inner.execute(call)
+    }
+    fn execute_event(
+        &self,
+        mut call: crate::HookMcpCall,
+        event: serde_json::Value,
+    ) -> futures::future::BoxFuture<'_, anyhow::Result<crate::HookMcpOutput>> {
+        call.metadata
+            .get_or_insert_with(Default::default)
+            .insert("host_thread_id".into(), serde_json::json!(self.thread_id));
+        self.inner.execute_event(call, event)
+    }
 }

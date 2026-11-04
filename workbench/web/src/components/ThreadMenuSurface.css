@@ -1,0 +1,17 @@
+.thread-context-layer{position:fixed;inset:0;z-index:1600;pointer-events:none}
+.thread-context-menu{position:fixed;box-sizing:border-box;pointer-events:auto;isolation:isolate;width:max-content;min-width:min(204px,calc(100vw - 16px));max-width:min(280px,calc(100vw - 16px));max-height:calc(100dvh - 16px);overflow:auto;overscroll-behavior:contain;padding:5px;background:#222;color:var(--text,#dfdfdf);border:1px solid #ffffff4a;border-radius:11px;box-shadow:0 0 0 1px #0009,0 12px 32px #0006,0 3px 8px #0004;font-family:var(--ui-font,system-ui);font-size:14px;font-weight:430;line-height:20px;letter-spacing:0;scrollbar-width:thin}
+.thread-context-menu>button{appearance:none;box-sizing:border-box;display:grid;grid-template-columns:16px minmax(0,1fr) auto;align-items:center;gap:7px;width:100%;min-height:24px;height:24px;margin:0;padding:2px 7px;border:0;border-radius:5px;background:transparent;color:inherit;font:inherit;letter-spacing:inherit;text-align:left;white-space:nowrap;cursor:default;outline:none;user-select:none}
+.thread-context-menu>button[data-expanded]{background:#ffffff0d}
+.thread-context-menu>button:hover:not(:disabled),.thread-context-menu>button:focus-visible{background:var(--action-blue,#286cd2);color:#fff}
+.thread-context-menu>button:disabled{color:color-mix(in srgb,var(--text,#dfdfdf) 36%,transparent)}
+.thread-context-icon{display:grid;place-items:center;width:16px;height:18px;flex:none}
+.thread-context-icon svg{display:block}
+.thread-context-label{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.thread-context-menu kbd{margin-left:10px;color:color-mix(in srgb,currentColor 40%,transparent);font:inherit;font-size:13px;line-height:18px;letter-spacing:.2px}
+.thread-context-menu>button:hover:not(:disabled) kbd,.thread-context-menu>button:focus-visible kbd{color:#ffffffa6}
+.thread-context-chevron{margin-left:12px;justify-self:end}
+.thread-context-separator{height:1px;margin:5px 10px;background:#ffffff20}
+:root[data-theme=light] .thread-context-menu{background:#f7f7f7;color:var(--text,#1a1c1f);border-color:#0000002e;box-shadow:0 0 0 1px #ffffffa6,0 12px 30px #0003,0 3px 8px #0002}
+:root[data-theme=light] .thread-context-menu>button[data-expanded]{background:#00000008}
+:root[data-theme=light] .thread-context-separator{background:#0000001a}
+@media(forced-colors:active){.thread-context-menu{background:Canvas;color:CanvasText;border-color:CanvasText;box-shadow:none}.thread-context-menu>button:disabled{color:GrayText}.thread-context-menu>button:hover:not(:disabled),.thread-context-menu>button:focus-visible{background:Highlight;color:HighlightText}.thread-context-menu kbd{color:inherit}.thread-context-separator{background:CanvasText}}

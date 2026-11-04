@@ -20,7 +20,9 @@ use codex_features::Feature;
 use codex_model_provider::ModelProvider;
 use codex_protocol::MemoryVersion;
 use codex_protocol::ThreadId;
+use codex_protocol::models::ManagedFileSystemPermissions;
 use codex_protocol::models::PermissionProfile;
+use codex_protocol::permissions::NetworkSandboxPolicy;
 use codex_protocol::protocol::AgentStatus;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::SandboxPolicy;
@@ -46,16 +48,39 @@ struct Counters {
 
 /// Runs memory phase 2 (aka consolidation) in strict order. The method represents the linear
 /// flow of the consolidation phase.
+#[cfg(test)]
 pub async fn run(
     context: Arc<MemoryStartupContext>,
     config: Arc<Config>,
     parent_permission_profile: PermissionProfile,
 ) {
+    // Dropping a Tokio join handle keeps the original detached-dispatch behavior.
+    drop(dispatch(context, config, parent_permission_profile).await);
+}
+
+/// Wait through the monitor's worker shutdown, artifact validation and lease update.
+pub(crate) async fn run_and_wait(
+    context: Arc<MemoryStartupContext>,
+    config: Arc<Config>,
+    parent_permission_profile: PermissionProfile,
+) {
+    if let Some(completion) = dispatch(context, config, parent_permission_profile).await
+        && let Err(err) = completion.await
+    {
+        tracing::error!("memory consolidation monitor failed: {err}");
+    }
+}
+
+async fn dispatch(
+    context: Arc<MemoryStartupContext>,
+    config: Arc<Config>,
+    parent_permission_profile: PermissionProfile,
+) -> Option<tokio::task::JoinHandle<()>> {
     let phase_two_e2e_timer = context.start_timer(MEMORY_PHASE_TWO_E2E_MS);
 
     let Some(db) = context.memory_store().await else {
         // This should not happen.
-        return;
+        return None;
     };
     let root = config
         .codex_home
@@ -68,7 +93,7 @@ pub async fn run(
         Ok(claim) => claim,
         Err(e) => {
             context.counter(MEMORY_PHASE_TWO_JOBS, /*inc*/ 1, &[("status", e)]);
-            return;
+            return None;
         }
     };
 
@@ -76,19 +101,20 @@ pub async fn run(
     if let Err(err) = prepare_memory_workspace(&root).await {
         tracing::error!("failed preparing memory workspace: {err}");
         job::failed(context.as_ref(), &db, &claim, "failed_prepare_workspace").await;
-        return;
+        return None;
     }
 
     // 3. Build the locked-down config used by the consolidation agent.
-    let Some(agent_config) = agent::get_config(
+    let Some(agent_config) = agent::get_config_with_permission_profile(
         config.as_ref(),
         parent_permission_profile,
         context.provider(),
+        context.consolidation_permission_profile(),
     ) else {
         // If we can't get the config, we can't consolidate.
         tracing::error!("failed to get agent config");
         job::failed(context.as_ref(), &db, &claim, "failed_sandbox_policy").await;
-        return;
+        return None;
     };
 
     // 4. Load current DB-backed Phase 2 inputs.
@@ -100,7 +126,7 @@ pub async fn run(
         Err(err) => {
             tracing::error!("failed to list stage1 outputs from global: {err}");
             job::failed(context.as_ref(), &db, &claim, "failed_load_stage1_outputs").await;
-            return;
+            return None;
         }
     };
     let raw_memory_count = raw_memories.len();
@@ -116,7 +142,7 @@ pub async fn run(
             "failed_sync_workspace_inputs",
         )
         .await;
-        return;
+        return None;
     }
 
     // 6. Use git to decide whether the synced workspace actually changed.
@@ -125,7 +151,7 @@ pub async fn run(
         Err(err) => {
             tracing::error!("failed checking memory workspace changes: {err}");
             job::failed(context.as_ref(), &db, &claim, "failed_workspace_status").await;
-            return;
+            return None;
         }
     };
     if !workspace_diff.has_changes()
@@ -148,14 +174,14 @@ pub async fn run(
             drop(phase_two_e2e_timer);
             context.record_storage_size(&root).await;
         }
-        return;
+        return None;
     }
 
     // 7. Persist the diff for the consolidation agent to inspect.
     if let Err(err) = write_workspace_diff(&root, &workspace_diff).await {
         tracing::error!("failed writing memory workspace diff file: {err}");
         job::failed(context.as_ref(), &db, &claim, "failed_workspace_diff_file").await;
-        return;
+        return None;
     }
 
     // 8. Spawn the consolidation agent.
@@ -168,12 +194,12 @@ pub async fn run(
         Err(err) => {
             tracing::error!("failed to spawn global memory consolidation agent: {err}");
             job::failed(context.as_ref(), &db, &claim, "failed_spawn_agent").await;
-            return;
+            return None;
         }
     };
 
     // 9. Hand off completion handling, heartbeats, and baseline reset.
-    agent::handle(
+    let completion = agent::handle(
         Arc::clone(&context),
         claim,
         new_watermark,
@@ -189,6 +215,7 @@ pub async fn run(
         input: raw_memory_count as i64,
     };
     emit_metrics(context.as_ref(), counters);
+    Some(completion)
 }
 
 async fn sync_phase2_workspace_inputs(
@@ -291,10 +318,20 @@ mod agent {
     use super::*;
     use tracing::warn;
 
+    #[cfg(test)]
     pub(super) fn get_config(
         config: &Config,
         parent_permission_profile: PermissionProfile,
         provider: &dyn ModelProvider,
+    ) -> Option<Config> {
+        get_config_with_permission_profile(config, parent_permission_profile, provider, None)
+    }
+
+    pub(super) fn get_config_with_permission_profile(
+        config: &Config,
+        parent_permission_profile: PermissionProfile,
+        provider: &dyn ModelProvider,
+        consolidation_permission_profile: Option<&PermissionProfile>,
     ) -> Option<Config> {
         let root = config
             .codex_home
@@ -341,6 +378,25 @@ mod agent {
         }
         .ok()?;
 
+        if let Some(profile) = consolidation_permission_profile {
+            // A host may preserve a narrower read policy that the legacy
+            // workspace-write translation cannot represent. This extension is
+            // never an escape hatch to disable sandboxing or enable network.
+            if !matches!(
+                profile,
+                PermissionProfile::Managed {
+                    file_system: ManagedFileSystemPermissions::Restricted { .. },
+                    network: NetworkSandboxPolicy::Restricted,
+                }
+            ) {
+                return None;
+            }
+            agent_config
+                .permissions
+                .set_permission_profile(profile.clone())
+                .ok()?;
+        }
+
         agent_config.model = Some(
             config
                 .memories
@@ -372,7 +428,7 @@ mod agent {
         version: MemoryVersion,
         agent: SpawnedConsolidationAgent,
         phase_two_e2e_timer: Option<codex_otel::Timer>,
-    ) {
+    ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let Some(db) = context.memory_store().await else {
                 return;
@@ -471,7 +527,7 @@ mod agent {
                 }
                 job::failed(context.as_ref(), &db, &claim, "failed_agent").await;
             }
-        });
+        })
     }
 
     async fn loop_agent(

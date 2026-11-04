@@ -1,0 +1,23 @@
+diff --git a/codex-rs/exec-server/src/client/http_response_body_stream.rs b/codex-rs/exec-server/src/client/http_response_body_stream.rs
+index 36f22176e..7d99bf204 100644
+--- a/codex-rs/exec-server/src/client/http_response_body_stream.rs
++++ b/codex-rs/exec-server/src/client/http_response_body_stream.rs
+@@ -80,6 +80,18 @@ pub struct HttpResponseBodyStream {
+ }
+ 
+ impl HttpResponseBodyStream {
++    /// Wraps a host-owned byte stream, preserving its limits and cancellation.
++    pub fn from_stream(
++        body: impl futures::Stream<Item = Result<Bytes, HttpError>> + Send + 'static,
++    ) -> Self {
++        Self {
++            inner: HttpResponseBodyStreamInner::Local {
++                body: Box::pin(body),
++            },
++            cancellation: None,
++        }
++    }
++
+     /// Creates an in-memory response stream from pre-buffered chunks.
+     ///
+     /// This is useful for [`crate::HttpClient`] implementations that already

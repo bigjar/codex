@@ -80,6 +80,18 @@ pub struct HttpResponseBodyStream {
 }
 
 impl HttpResponseBodyStream {
+    /// Wraps a host-owned byte stream, preserving its limits and cancellation.
+    pub fn from_stream(
+        body: impl futures::Stream<Item = Result<Bytes, HttpError>> + Send + 'static,
+    ) -> Self {
+        Self {
+            inner: HttpResponseBodyStreamInner::Local {
+                body: Box::pin(body),
+            },
+            cancellation: None,
+        }
+    }
+
     /// Creates an in-memory response stream from pre-buffered chunks.
     ///
     /// This is useful for [`crate::HttpClient`] implementations that already

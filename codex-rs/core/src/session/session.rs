@@ -1632,14 +1632,19 @@ impl Session {
                 &session_configuration.disabled_plugin_ids,
             )
             .await;
-            let (hooks, async_hook_results) = Hooks::new(
-                hooks_config,
-                thread_id,
-                Arc::new(CoreHookMcpExecutor {
-                    runtime: Arc::clone(&mcp_runtime),
-                    thread_id,
-                }),
-            )?;
+            let (hooks, async_hook_results) =
+                if let Some(host) = thread_extension_data.get::<codex_hooks::HostedHooks>() {
+                    host.build(thread_id)?
+                } else {
+                    Hooks::new(
+                        hooks_config,
+                        thread_id,
+                        Arc::new(CoreHookMcpExecutor {
+                            runtime: Arc::clone(&mcp_runtime),
+                            thread_id,
+                        }),
+                    )?
+                };
             for warning in hooks.startup_warnings() {
                 post_session_configured_events.push(Event {
                     id: INITIAL_SUBMIT_ID.to_owned(),

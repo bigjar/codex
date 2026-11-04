@@ -86,6 +86,7 @@ struct NormalizedHandler {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DiscoveryMode {
     Runtime,
+    Hosted,
     Listing,
 }
 
@@ -502,7 +503,7 @@ fn append_hook_events(
     }
 
     for (event_name, groups) in hook_events.into_matcher_groups() {
-        append_matcher_groups(
+        append_matcher_groups_with_mode(
             handlers,
             hook_entries,
             warnings,
@@ -510,10 +511,12 @@ fn append_hook_events(
             &mut source,
             event_name,
             groups,
+            policy.mode,
         );
     }
 }
 
+#[cfg(test)]
 fn append_matcher_groups(
     handlers: &mut Vec<ConfiguredHandler>,
     hook_entries: &mut Vec<HookListEntry>,
@@ -522,6 +525,29 @@ fn append_matcher_groups(
     source: &mut HookHandlerSource<'_>,
     event_name: codex_protocol::protocol::HookEventName,
     groups: Vec<MatcherGroup>,
+) {
+    append_matcher_groups_with_mode(
+        handlers,
+        hook_entries,
+        warnings,
+        display_order,
+        source,
+        event_name,
+        groups,
+        DiscoveryMode::Runtime,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_matcher_groups_with_mode(
+    handlers: &mut Vec<ConfiguredHandler>,
+    hook_entries: &mut Vec<HookListEntry>,
+    warnings: &mut Vec<String>,
+    display_order: &mut i64,
+    source: &mut HookHandlerSource<'_>,
+    event_name: codex_protocol::protocol::HookEventName,
+    groups: Vec<MatcherGroup>,
+    mode: DiscoveryMode,
 ) {
     for (group_index, group) in groups.into_iter().enumerate() {
         let matcher = matcher_pattern_for_event(event_name, group.matcher.as_deref());
@@ -627,7 +653,7 @@ fn append_matcher_groups(
                     timeout_sec,
                     status_message,
                 } => {
-                    if event_name == HookEventName::SessionEnd {
+                    if event_name == HookEventName::SessionEnd && mode != DiscoveryMode::Hosted {
                         source.record_load_failure(
                             format!(
                                 "skipping MCP tool hook in {}: {} MCP hooks are not supported",

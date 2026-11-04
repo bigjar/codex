@@ -6,6 +6,7 @@ use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 
 pub struct Job {
+    pub(crate) elevated: bool,
     pub id: String,
     pub ctx: Arc<RunContext>,
     pub command: String,
@@ -16,6 +17,13 @@ pub struct Job {
     pub port: Option<u16>,
 }
 pub async fn start(ctx: Arc<RunContext>, args: &Value) -> Result<Value> {
+    start_authorized(ctx, args, false).await
+}
+pub(crate) async fn start_authorized(
+    ctx: Arc<RunContext>,
+    args: &Value,
+    elevated: bool,
+) -> Result<Value> {
     let command = args["command"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("缺少 command"))?
@@ -23,6 +31,7 @@ pub async fn start(ctx: Arc<RunContext>, args: &Value) -> Result<Value> {
     ensure!(!command.trim().is_empty(), "命令为空");
     let id = crate::types::id("job");
     let job = Arc::new(Job {
+        elevated,
         id: id.clone(),
         command: command.clone(),
         cancel: ctx.cancel.child_token(),
@@ -51,7 +60,9 @@ pub async fn start(ctx: Arc<RunContext>, args: &Value) -> Result<Value> {
         .await;
         let value = match result {
             Ok(v) => v,
-            Err(e) => json!({"ok":false,"error":e.to_string()}),
+            Err(e) => {
+                json!({"ok":false,"error":e.to_string(),"outcome_unknown":e.downcast_ref::<crate::execution::commands::CommandOutcomeUnknown>().is_some()})
+            }
         };
         if value["exit_code"].as_i64().is_some_and(|n| n != 0) || value["ok"] == false {
             ctx.progress

@@ -62,6 +62,245 @@ use tokio::time::Instant;
 #[path = "startup_dual_write_tests.rs"]
 mod dual_write;
 
+#[test]
+fn startup_options_default_preserves_interactive_sources() {
+    let options = crate::MemoryStartupOptions::default();
+    assert_eq!(options.consolidation_permission_profile, None);
+    assert_eq!(
+        options.allowed_sources,
+        *codex_rollout::INTERACTIVE_SESSION_SOURCES
+    );
+    assert!(!options.allowed_sources.contains(&SessionSource::Exec));
+    assert!(
+        !options
+            .allowed_sources
+            .contains(&SessionSource::Custom("nexus".into()))
+    );
+    let cloned = options.cancellation.clone();
+    assert!(!cloned.is_cancelled());
+    options.cancellation.cancel();
+    assert!(cloned.is_cancelled());
+}
+
+#[tokio::test]
+async fn startup_options_extract_truthful_custom_source_without_enabling_exec() -> anyhow::Result<()>
+{
+    let server = start_mock_server().await;
+    let home = Arc::new(TempDir::new()?);
+    let test = build_test_codex(&server, Arc::clone(&home)).await?;
+    let db = test.codex.state_db().expect("state db enabled");
+    let custom_source = SessionSource::Custom("nexus".into());
+    let now = chrono::Utc::now() - chrono::Duration::hours(2);
+    let custom = seed_stage1_candidate_with_source(
+        db.as_ref(),
+        home.path(),
+        now,
+        "custom",
+        custom_source.clone(),
+    )
+    .await?;
+    let exec = seed_stage1_candidate_with_source(
+        db.as_ref(),
+        home.path(),
+        now,
+        "exec",
+        SessionSource::Exec,
+    )
+    .await?;
+    let provider = Arc::new(MockMemoryModelProvider::new(
+        test.config.model_provider.clone(),
+        Some(test.thread_manager.auth_manager()),
+    ));
+    let (default_context, config) = memory_startup_context_with_provider(&test, provider).await;
+    phase1::run(default_context, Arc::clone(&config)).await;
+    assert!(
+        db.memories()
+            .list_stage1_outputs_for_global(10)
+            .await?
+            .is_empty()
+    );
+
+    let empty_context = Arc::new(MemoryStartupContext::new_with_allowed_sources(
+        Arc::clone(&test.thread_manager),
+        test.thread_manager.auth_manager(),
+        test.session_configured.thread_id,
+        Arc::clone(&test.codex),
+        config.as_ref(),
+        custom_source.clone(),
+        vec![],
+        None,
+    ));
+    phase1::run(empty_context, Arc::clone(&config)).await;
+    assert!(
+        db.memories()
+            .list_stage1_outputs_for_global(10)
+            .await?
+            .is_empty()
+    );
+
+    let response = mount_sse_once(&server, sse(vec![
+        ev_response_created("resp-custom"),
+        ev_assistant_message("msg-custom", &json!({"raw_memory":"custom fact", "rollout_summary":"custom summary", "rollout_slug":"custom"}).to_string()),
+        ev_completed("resp-custom"),
+    ])).await;
+    let context = Arc::new(MemoryStartupContext::new_with_allowed_sources(
+        Arc::clone(&test.thread_manager),
+        test.thread_manager.auth_manager(),
+        test.session_configured.thread_id,
+        Arc::clone(&test.codex),
+        config.as_ref(),
+        custom_source.clone(),
+        vec![custom_source.clone()],
+        None,
+    ));
+    phase1::run(context, config).await;
+    assert_eq!(response.requests().len(), 1);
+    let outputs = db.memories().list_stage1_outputs_for_global(10).await?;
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].thread_id, custom);
+    assert_eq!(
+        db.get_thread(custom).await?.expect("custom thread").source,
+        serde_json::to_string(&custom_source)?
+    );
+    assert_eq!(
+        db.get_thread(exec).await?.expect("exec thread").source,
+        SessionSource::Exec.to_string()
+    );
+    shutdown_test_codex(&test).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_options_cancelled_before_start_does_not_prepare_memory_root() -> anyhow::Result<()>
+{
+    let server = start_mock_server().await;
+    let home = Arc::new(TempDir::new()?);
+    let test = build_test_codex(&server, Arc::clone(&home)).await?;
+    let options = crate::MemoryStartupOptions::default();
+    options.cancellation.cancel();
+    run_startup_with_options(&test, options).await;
+    assert!(!home.path().join("memories").exists());
+    shutdown_test_codex(&test).await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn startup_options_cancel_during_extraction_finishes_lease_without_consolidating()
+-> anyhow::Result<()> {
+    let server = start_mock_server().await;
+    let home = Arc::new(TempDir::new()?);
+    let test = build_test_codex(&server, Arc::clone(&home)).await?;
+    let db = test.codex.state_db().expect("state db enabled");
+    let source = SessionSource::Custom("nexus".into());
+    let candidate = seed_stage1_candidate_with_source(
+        db.as_ref(),
+        home.path(),
+        chrono::Utc::now() - chrono::Duration::hours(2),
+        "cancel-phase-one",
+        source.clone(),
+    )
+    .await?;
+    let options = crate::MemoryStartupOptions {
+        allowed_sources: vec![source],
+        ..Default::default()
+    };
+    let cancellation = options.cancellation.clone();
+    let response = mount_sse_once_match(
+        &server,
+        move |_request: &wiremock::Request| {
+            cancellation.cancel();
+            true
+        },
+        sse(vec![
+            ev_response_created("resp-cancel-phase-one"),
+            ev_assistant_message("msg-cancel-phase-one", &json!({"raw_memory":"fact", "rollout_summary":"summary", "rollout_slug":"cancelled"}).to_string()),
+            ev_completed("resp-cancel-phase-one"),
+        ]),
+    ).await;
+    run_startup_with_options(&test, options).await;
+    assert_eq!(response.requests().len(), 1);
+    let outputs = db.memories().list_stage1_outputs_for_global(10).await?;
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].thread_id, candidate);
+    assert!(
+        !home
+            .path()
+            .join("memories/phase2_workspace_diff.md")
+            .exists()
+    );
+    shutdown_test_codex(&test).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_options_awaits_consolidation_cleanup() -> anyhow::Result<()> {
+    let server = start_mock_server().await;
+    let home = Arc::new(TempDir::new()?);
+    let db = init_state_db(&home).await?;
+    let root = home.path().join("memories");
+    seed_stage1_output(
+        db.as_ref(),
+        home.path(),
+        chrono::Utc::now(),
+        "raw memory",
+        "summary",
+        "awaited",
+    )
+    .await?;
+    seed_required_memory_artifacts(&root).await?;
+    reset_git_repository(&root).await?;
+    let response = mount_sse_once(
+        &server,
+        sse(vec![
+            ev_response_created("resp-awaited"),
+            ev_assistant_message("msg-awaited", "consolidation complete"),
+            ev_completed("resp-awaited"),
+        ]),
+    )
+    .await;
+    let test = build_test_codex(&server, Arc::clone(&home)).await?;
+    run_startup_with_options(&test, crate::MemoryStartupOptions::default()).await;
+    assert_eq!(response.requests().len(), 1);
+    assert_eq!(
+        db.memories()
+            .try_claim_global_phase2_job(ThreadId::new(), 3600)
+            .await?,
+        Phase2JobClaimOutcome::SkippedCooldown
+    );
+    assert!(!root.join("phase2_workspace_diff.md").exists());
+    let request = response.requests().remove(0);
+    let child_id = ThreadId::from_string(
+        request.body_json()["client_metadata"]["thread_id"]
+            .as_str()
+            .expect("worker id"),
+    )?;
+    assert!(test.thread_manager.remove_thread(&child_id).await.is_none());
+    shutdown_test_codex(&test).await?;
+    Ok(())
+}
+
+async fn run_startup_with_options(test: &TestCodex, options: crate::MemoryStartupOptions) {
+    let snapshot = test.codex.config_snapshot().await;
+    let mut config = test.config.clone();
+    config
+        .features
+        .enable(Feature::MemoryTool)
+        .expect("feature allowed");
+    let permissions = config.permissions.effective_permission_profile();
+    crate::run_memories_startup_task_with_options(
+        Arc::clone(&test.thread_manager),
+        test.thread_manager.auth_manager(),
+        test.session_configured.thread_id,
+        Arc::clone(&test.codex),
+        Arc::new(config),
+        permissions,
+        snapshot.session_source,
+        options,
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn memories_startup_creates_memory_root() -> anyhow::Result<()> {
     let server = start_mock_server().await;
@@ -1291,6 +1530,17 @@ async fn seed_stage1_candidate(
     updated_at: chrono::DateTime<chrono::Utc>,
     rollout_slug: &str,
 ) -> anyhow::Result<ThreadId> {
+    seed_stage1_candidate_with_source(db, codex_home, updated_at, rollout_slug, SessionSource::Cli)
+        .await
+}
+
+async fn seed_stage1_candidate_with_source(
+    db: &codex_state::StateRuntime,
+    codex_home: &Path,
+    updated_at: chrono::DateTime<chrono::Utc>,
+    rollout_slug: &str,
+    source: SessionSource,
+) -> anyhow::Result<ThreadId> {
     let thread_id = ThreadId::new();
     let rollout_path = codex_home.join(format!("rollout-{thread_id}.jsonl"));
     let line = RolloutLine {
@@ -1325,12 +1575,8 @@ async fn seed_stage1_candidate(
     });
     tokio::fs::write(&rollout_path, format!("{meta}\n{jsonl}\n")).await?;
 
-    let mut metadata_builder = codex_state::ThreadMetadataBuilder::new(
-        thread_id,
-        rollout_path,
-        updated_at,
-        SessionSource::Cli,
-    );
+    let mut metadata_builder =
+        codex_state::ThreadMetadataBuilder::new(thread_id, rollout_path, updated_at, source);
     metadata_builder.cwd = codex_home.join(format!("workspace-{rollout_slug}"));
     metadata_builder.model_provider = Some("test-provider".to_string());
     metadata_builder.git_branch = Some(format!("branch-{rollout_slug}"));

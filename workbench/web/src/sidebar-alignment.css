@@ -1,0 +1,19 @@
+.sidebar-preferences{margin:4px 12px;color:#a5a5a5;font-size:12px;flex-shrink:0}
+.sidebar-preferences summary{cursor:pointer;padding:4px 0}
+.sidebar-preferences form,.sidebar-preferences label{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:5px 0}
+.sidebar-preferences input{min-width:0;width:130px}.sidebar-preferences select{max-width:140px}
+.sidebar-preferences button,.sidebar-preferences input,.sidebar-preferences select{font:inherit;color:inherit;background:#262626;border:1px solid #424242;border-radius:5px;padding:4px}
+.sidebar .sidebar-section-label>button{font-size:11px;max-width:44px;padding:3px;color:inherit;background:none;border:0;cursor:pointer}
+.sidebar .sidebar-section-label>span,.sidebar .sidebar-section-label>h2{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin:0;padding:0}
+.thread-item-actions .thread-section-control{width:30px;max-width:30px;padding:0;border:0;background:transparent;color:#a5a5a5;font-size:11px;cursor:pointer}
+.thread-search-snippet{display:block;padding:0 12px 6px;font-size:11px;line-height:1.5;color:#999;overflow-wrap:anywhere;max-height:54px;overflow:hidden}
+.message-actions{display:flex;gap:10px;margin-top:8px;font-size:12px}
+.message-actions button{border:0;background:transparent;color:#a5a5a5;cursor:pointer;padding:2px 0}
+.message-actions button:hover{color:#eee}.message-actions button:disabled{opacity:.4;cursor:default}
+.git-forge{padding:6px 10px;font-size:12px;border-bottom:1px solid #383838}.git-forge summary{cursor:pointer;padding:5px 0}.git-forge fieldset{border:1px solid #444;border-radius:6px;margin:8px 0;padding:8px}.git-forge fieldset>label{display:block;margin:6px 0}.git-forge textarea{width:100%;box-sizing:border-box;background:#202020;color:inherit;border:1px solid #444;resize:vertical}.git-forge input{min-width:0;max-width:240px}.forge-diagnostics{max-height:260px;max-width:100%;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:8px;background:#151515}.forge-preview{padding:8px;border:1px solid #595959}.git-forge article{border-top:1px solid #444;padding:5px 0}.git-forge p{overflow-wrap:anywhere}
+.git-forge fieldset{min-inline-size:0;max-width:100%;box-sizing:border-box}
+.git-forge .dev-toolbar>label{display:flex;flex:1 1 140px;flex-direction:column;gap:4px}
+.git-forge label:has(input[type=checkbox]){flex-direction:row;align-items:center}
+.git-forge input:not([type=checkbox]),.git-forge select{width:100%;max-width:100%;box-sizing:border-box}
+.git-forge input[type=checkbox]{flex:0 0 auto;width:auto}
+.git-forge button{white-space:normal;overflow-wrap:anywhere;max-width:100%}

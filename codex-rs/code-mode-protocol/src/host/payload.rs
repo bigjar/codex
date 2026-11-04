@@ -335,6 +335,9 @@ pub enum WireRuntimeResponse {
         cell_id: WireCellId,
         content_items: Vec<WireContentItem>,
         error_text: Option<String>,
+        /// Additive V1 timing metadata emitted by installed host 0.165.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result_buffered_for_ns: Option<u64>,
         code_mode_host_duration_ns: u64,
     },
 }
@@ -385,6 +388,7 @@ impl TryFrom<RuntimeResponse> for WireRuntimeResponse {
                     cell_id: cell_id.into(),
                     content_items: content_items.into_iter().map(Into::into).collect(),
                     error_text,
+                    result_buffered_for_ns: None,
                     code_mode_host_duration_ns: u64::try_from(code_mode_host_duration.as_nanos())
                         .unwrap_or(u64::MAX),
                 }
@@ -418,6 +422,7 @@ impl From<WireRuntimeResponse> for RuntimeResponse {
                 cell_id,
                 content_items,
                 error_text,
+                result_buffered_for_ns: _,
                 code_mode_host_duration_ns,
             } => Self::Result {
                 cell_id: cell_id.into(),

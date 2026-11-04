@@ -98,3 +98,6 @@ __pycache__/
 # Embedded workbench runtime state
 /codex-rs/workbench-data/
 /workbench-data/
+
+# Local workbench analysis, screenshots and installation evidence
+/workbench/analysis/

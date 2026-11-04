@@ -1,0 +1,7 @@
+const fs=require('node:fs')
+const {sourceIdentity}=require('../src/build-identity.cjs')
+const {writeBuildReceipt}=require('../src/build-receipt.cjs')
+const [action,repo,snapshot,binary,profile,build]=process.argv.slice(2)
+if(action==='begin')fs.writeFileSync(snapshot,JSON.stringify(sourceIdentity(repo)),{mode:0o600})
+else if(action==='finish')writeBuildReceipt(repo,binary,profile,JSON.parse(fs.readFileSync(snapshot,'utf8')),JSON.parse(build))
+else throw Error('Unknown build receipt action')

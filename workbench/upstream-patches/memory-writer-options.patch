@@ -1,0 +1,1020 @@
+diff --git a/codex-rs/memories/write/src/lib.rs b/codex-rs/memories/write/src/lib.rs
+index 943076767..b468b58c8 100644
+--- a/codex-rs/memories/write/src/lib.rs
++++ b/codex-rs/memories/write/src/lib.rs
+@@ -26,6 +26,9 @@ pub use control::clear_memory_roots_contents;
+ pub use extensions::prune_old_extension_resources;
+ pub use prompts::build_consolidation_prompt;
+ pub use prompts::build_stage_one_input_message;
++pub use start::MemoryStartupCancellationToken;
++pub use start::MemoryStartupOptions;
++pub use start::run_memories_startup_task_with_options;
+ pub use start::start_memories_startup_task;
+ pub use storage::rebuild_raw_memories_file_from_memories;
+ pub use storage::rollout_summary_file_stem;
+diff --git a/codex-rs/memories/write/src/phase1.rs b/codex-rs/memories/write/src/phase1.rs
+index cddb20dad..6970df37d 100644
+--- a/codex-rs/memories/write/src/phase1.rs
++++ b/codex-rs/memories/write/src/phase1.rs
+@@ -18,7 +18,6 @@ use codex_protocol::models::BaseInstructions;
+ use codex_protocol::models::ContentItem;
+ use codex_protocol::models::ResponseItem;
+ use codex_protocol::protocol::TokenUsage;
+-use codex_rollout::INTERACTIVE_SESSION_SOURCES;
+ use codex_rollout::RolloutItem;
+ use codex_secrets::redact_secrets;
+ use futures::StreamExt;
+@@ -120,17 +119,17 @@ async fn claim_startup_jobs(
+     context: &MemoryStartupContext,
+     memories_config: &MemoriesConfig,
+ ) -> Option<Vec<codex_state::Stage1JobClaim>> {
++    // The state query treats an empty source filter as unrestricted. The host's
++    // explicit empty allowlist instead means no eligible extraction sources.
++    if context.allowed_sources().is_empty() {
++        return Some(Vec::new());
++    }
+     let Some(state_db) = context.memory_store().await else {
+         // This should not happen.
+         warn!("state db unavailable while claiming phase-1 startup jobs; skipping");
+         return None;
+     };
+ 
+-    let allowed_sources = INTERACTIVE_SESSION_SOURCES
+-        .iter()
+-        .map(ToString::to_string)
+-        .collect::<Vec<_>>();
+-
+     match state_db
+         .claim_stage1_jobs_for_startup(
+             context.thread_id(),
+@@ -139,7 +138,7 @@ async fn claim_startup_jobs(
+                 max_claimed: memories_config.max_rollouts_per_startup,
+                 max_age_days: memories_config.max_rollout_age_days,
+                 min_rollout_idle_hours: memories_config.min_rollout_idle_hours,
+-                allowed_sources: allowed_sources.as_slice(),
++                allowed_sources: context.allowed_sources(),
+                 lease_seconds: crate::stage_one::JOB_LEASE_SECONDS,
+             },
+         )
+diff --git a/codex-rs/memories/write/src/phase2.rs b/codex-rs/memories/write/src/phase2.rs
+index d6d245f59..efe887dc0 100644
+--- a/codex-rs/memories/write/src/phase2.rs
++++ b/codex-rs/memories/write/src/phase2.rs
+@@ -20,7 +20,9 @@ use codex_features::Feature;
+ use codex_model_provider::ModelProvider;
+ use codex_protocol::MemoryVersion;
+ use codex_protocol::ThreadId;
++use codex_protocol::models::ManagedFileSystemPermissions;
+ use codex_protocol::models::PermissionProfile;
++use codex_protocol::permissions::NetworkSandboxPolicy;
+ use codex_protocol::protocol::AgentStatus;
+ use codex_protocol::protocol::AskForApproval;
+ use codex_protocol::protocol::SandboxPolicy;
+@@ -46,16 +48,39 @@ struct Counters {
+ 
+ /// Runs memory phase 2 (aka consolidation) in strict order. The method represents the linear
+ /// flow of the consolidation phase.
++#[cfg(test)]
+ pub async fn run(
+     context: Arc<MemoryStartupContext>,
+     config: Arc<Config>,
+     parent_permission_profile: PermissionProfile,
+ ) {
++    // Dropping a Tokio join handle keeps the original detached-dispatch behavior.
++    drop(dispatch(context, config, parent_permission_profile).await);
++}
++
++/// Wait through the monitor's worker shutdown, artifact validation and lease update.
++pub(crate) async fn run_and_wait(
++    context: Arc<MemoryStartupContext>,
++    config: Arc<Config>,
++    parent_permission_profile: PermissionProfile,
++) {
++    if let Some(completion) = dispatch(context, config, parent_permission_profile).await
++        && let Err(err) = completion.await
++    {
++        tracing::error!("memory consolidation monitor failed: {err}");
++    }
++}
++
++async fn dispatch(
++    context: Arc<MemoryStartupContext>,
++    config: Arc<Config>,
++    parent_permission_profile: PermissionProfile,
++) -> Option<tokio::task::JoinHandle<()>> {
+     let phase_two_e2e_timer = context.start_timer(MEMORY_PHASE_TWO_E2E_MS);
+ 
+     let Some(db) = context.memory_store().await else {
+         // This should not happen.
+-        return;
++        return None;
+     };
+     let root = config
+         .codex_home
+@@ -68,7 +93,7 @@ pub async fn run(
+         Ok(claim) => claim,
+         Err(e) => {
+             context.counter(MEMORY_PHASE_TWO_JOBS, /*inc*/ 1, &[("status", e)]);
+-            return;
++            return None;
+         }
+     };
+ 
+@@ -76,19 +101,20 @@ pub async fn run(
+     if let Err(err) = prepare_memory_workspace(&root).await {
+         tracing::error!("failed preparing memory workspace: {err}");
+         job::failed(context.as_ref(), &db, &claim, "failed_prepare_workspace").await;
+-        return;
++        return None;
+     }
+ 
+     // 3. Build the locked-down config used by the consolidation agent.
+-    let Some(agent_config) = agent::get_config(
++    let Some(agent_config) = agent::get_config_with_permission_profile(
+         config.as_ref(),
+         parent_permission_profile,
+         context.provider(),
++        context.consolidation_permission_profile(),
+     ) else {
+         // If we can't get the config, we can't consolidate.
+         tracing::error!("failed to get agent config");
+         job::failed(context.as_ref(), &db, &claim, "failed_sandbox_policy").await;
+-        return;
++        return None;
+     };
+ 
+     // 4. Load current DB-backed Phase 2 inputs.
+@@ -100,7 +126,7 @@ pub async fn run(
+         Err(err) => {
+             tracing::error!("failed to list stage1 outputs from global: {err}");
+             job::failed(context.as_ref(), &db, &claim, "failed_load_stage1_outputs").await;
+-            return;
++            return None;
+         }
+     };
+     let raw_memory_count = raw_memories.len();
+@@ -116,7 +142,7 @@ pub async fn run(
+             "failed_sync_workspace_inputs",
+         )
+         .await;
+-        return;
++        return None;
+     }
+ 
+     // 6. Use git to decide whether the synced workspace actually changed.
+@@ -125,7 +151,7 @@ pub async fn run(
+         Err(err) => {
+             tracing::error!("failed checking memory workspace changes: {err}");
+             job::failed(context.as_ref(), &db, &claim, "failed_workspace_status").await;
+-            return;
++            return None;
+         }
+     };
+     if !workspace_diff.has_changes()
+@@ -148,14 +174,14 @@ pub async fn run(
+             drop(phase_two_e2e_timer);
+             context.record_storage_size(&root).await;
+         }
+-        return;
++        return None;
+     }
+ 
+     // 7. Persist the diff for the consolidation agent to inspect.
+     if let Err(err) = write_workspace_diff(&root, &workspace_diff).await {
+         tracing::error!("failed writing memory workspace diff file: {err}");
+         job::failed(context.as_ref(), &db, &claim, "failed_workspace_diff_file").await;
+-        return;
++        return None;
+     }
+ 
+     // 8. Spawn the consolidation agent.
+@@ -168,12 +194,12 @@ pub async fn run(
+         Err(err) => {
+             tracing::error!("failed to spawn global memory consolidation agent: {err}");
+             job::failed(context.as_ref(), &db, &claim, "failed_spawn_agent").await;
+-            return;
++            return None;
+         }
+     };
+ 
+     // 9. Hand off completion handling, heartbeats, and baseline reset.
+-    agent::handle(
++    let completion = agent::handle(
+         Arc::clone(&context),
+         claim,
+         new_watermark,
+@@ -189,6 +215,7 @@ pub async fn run(
+         input: raw_memory_count as i64,
+     };
+     emit_metrics(context.as_ref(), counters);
++    Some(completion)
+ }
+ 
+ async fn sync_phase2_workspace_inputs(
+@@ -291,10 +318,20 @@ mod agent {
+     use super::*;
+     use tracing::warn;
+ 
++    #[cfg(test)]
+     pub(super) fn get_config(
+         config: &Config,
+         parent_permission_profile: PermissionProfile,
+         provider: &dyn ModelProvider,
++    ) -> Option<Config> {
++        get_config_with_permission_profile(config, parent_permission_profile, provider, None)
++    }
++
++    pub(super) fn get_config_with_permission_profile(
++        config: &Config,
++        parent_permission_profile: PermissionProfile,
++        provider: &dyn ModelProvider,
++        consolidation_permission_profile: Option<&PermissionProfile>,
+     ) -> Option<Config> {
+         let root = config
+             .codex_home
+@@ -341,6 +378,25 @@ mod agent {
+         }
+         .ok()?;
+ 
++        if let Some(profile) = consolidation_permission_profile {
++            // A host may preserve a narrower read policy that the legacy
++            // workspace-write translation cannot represent. This extension is
++            // never an escape hatch to disable sandboxing or enable network.
++            if !matches!(
++                profile,
++                PermissionProfile::Managed {
++                    file_system: ManagedFileSystemPermissions::Restricted { .. },
++                    network: NetworkSandboxPolicy::Restricted,
++                }
++            ) {
++                return None;
++            }
++            agent_config
++                .permissions
++                .set_permission_profile(profile.clone())
++                .ok()?;
++        }
++
+         agent_config.model = Some(
+             config
+                 .memories
+@@ -372,7 +428,7 @@ mod agent {
+         version: MemoryVersion,
+         agent: SpawnedConsolidationAgent,
+         phase_two_e2e_timer: Option<codex_otel::Timer>,
+-    ) {
++    ) -> tokio::task::JoinHandle<()> {
+         tokio::spawn(async move {
+             let Some(db) = context.memory_store().await else {
+                 return;
+@@ -471,7 +527,7 @@ mod agent {
+                 }
+                 job::failed(context.as_ref(), &db, &claim, "failed_agent").await;
+             }
+-        });
++        })
+     }
+ 
+     async fn loop_agent(
+diff --git a/codex-rs/memories/write/src/phase2_sandbox_tests.rs b/codex-rs/memories/write/src/phase2_sandbox_tests.rs
+index b7e991a16..be12a6b73 100644
+--- a/codex-rs/memories/write/src/phase2_sandbox_tests.rs
++++ b/codex-rs/memories/write/src/phase2_sandbox_tests.rs
+@@ -2,6 +2,8 @@ use super::agent;
+ use codex_model_provider::create_model_provider;
+ use codex_protocol::models::ManagedFileSystemPermissions;
+ use codex_protocol::models::PermissionProfile;
++use codex_protocol::permissions::FileSystemAccessMode;
++use codex_protocol::permissions::FileSystemSandboxEntry;
+ use codex_protocol::permissions::NetworkSandboxPolicy;
+ use codex_protocol::protocol::SandboxPolicy;
+ use core_test_support::responses::start_mock_server;
+@@ -65,3 +67,82 @@ async fn consolidation_uses_canonical_parent_enforcement() -> anyhow::Result<()>
+     test.codex.shutdown_and_wait().await?;
+     Ok(())
+ }
++
++#[tokio::test]
++async fn consolidation_host_override_preserves_restricted_reads_and_rejects_escape_hatches()
++-> anyhow::Result<()> {
++    let server = start_mock_server().await;
++    let home = Arc::new(TempDir::new()?);
++    let test = test_codex()
++        .with_home(home)
++        .build_with_auto_env(&server)
++        .await?;
++    let provider = create_model_provider(
++        test.config.model_provider.clone(),
++        Some(test.thread_manager.auth_manager()),
++    );
++    let root = crate::memory_root(&test.config.codex_home);
++    let profile = PermissionProfile::Managed {
++        file_system: ManagedFileSystemPermissions::Restricted {
++            entries: vec![FileSystemSandboxEntry::new(
++                root.clone().into(),
++                FileSystemAccessMode::Write,
++            )],
++            glob_scan_max_depth: None,
++        },
++        network: NetworkSandboxPolicy::Restricted,
++    };
++    let parent = test.config.permissions.effective_permission_profile();
++    let agent_config = agent::get_config_with_permission_profile(
++        &test.config,
++        parent.clone(),
++        provider.as_ref(),
++        Some(&profile),
++    )
++    .expect("restricted host override accepted");
++    assert_eq!(agent_config.permissions.permission_profile(), &profile);
++    let (fs, network) = agent_config
++        .permissions
++        .permission_profile()
++        .to_runtime_permissions();
++    assert_eq!(network, NetworkSandboxPolicy::Restricted);
++    assert!(
++        fs.can_read_local_path_with_cwd(root.join("memory_summary.md").as_path(), root.as_path())
++    );
++    assert!(fs.can_write_local_path_with_cwd(root.join("MEMORY.md").as_path(), root.as_path()));
++    assert!(!fs.can_read_local_path_with_cwd(
++        test.config.codex_home.join("auth.json").as_path(),
++        root.as_path()
++    ));
++    assert!(!fs.can_read_local_path_with_cwd(test.config.cwd.as_path(), root.as_path()));
++
++    for invalid in [
++        PermissionProfile::Disabled,
++        PermissionProfile::External {
++            network: NetworkSandboxPolicy::Restricted,
++        },
++        PermissionProfile::Managed {
++            file_system: ManagedFileSystemPermissions::Unrestricted,
++            network: NetworkSandboxPolicy::Restricted,
++        },
++        PermissionProfile::Managed {
++            file_system: ManagedFileSystemPermissions::Restricted {
++                entries: vec![],
++                glob_scan_max_depth: None,
++            },
++            network: NetworkSandboxPolicy::Enabled,
++        },
++    ] {
++        assert!(
++            agent::get_config_with_permission_profile(
++                &test.config,
++                parent.clone(),
++                provider.as_ref(),
++                Some(&invalid)
++            )
++            .is_none()
++        );
++    }
++    test.codex.shutdown_and_wait().await?;
++    Ok(())
++}
+diff --git a/codex-rs/memories/write/src/runtime.rs b/codex-rs/memories/write/src/runtime.rs
+index 8ca8fc9d1..a578e007b 100644
+--- a/codex-rs/memories/write/src/runtime.rs
++++ b/codex-rs/memories/write/src/runtime.rs
+@@ -29,6 +29,7 @@ use codex_protocol::MemoryVersion;
+ use codex_protocol::SessionId;
+ use codex_protocol::ThreadId;
+ use codex_protocol::config_types::ReasoningSummary;
++use codex_protocol::models::PermissionProfile;
+ use codex_protocol::openai_models::ModelInfo;
+ use codex_protocol::openai_models::ReasoningEffort;
+ use codex_protocol::protocol::InternalSessionSource;
+@@ -79,6 +80,8 @@ impl StageOneRequestContext {
+ 
+ pub(crate) struct MemoryStartupContext {
+     version: MemoryVersion,
++    allowed_sources: Vec<String>,
++    consolidation_permission_profile: Option<PermissionProfile>,
+     thread_id: ThreadId,
+     thread: Arc<CodexThread>,
+     thread_manager: Arc<ThreadManager>,
+@@ -87,6 +90,32 @@ pub(crate) struct MemoryStartupContext {
+     session_telemetry: SessionTelemetry,
+ }
+ 
++// State metadata persists string enum variants directly and data-bearing
++// variants as JSON. Keep the historical display filter too for older records.
++fn source_filter_encodings(sources: &[SessionSource]) -> Vec<String> {
++    let mut encodings = Vec::new();
++    for source in sources {
++        let display = source.to_string();
++        // Only retain a legacy label when parsing it yields the same source.
++        // E.g. Custom("exec") must not accidentally authorize Exec records.
++        if SessionSource::from_startup_arg(&display).ok().as_ref() == Some(source)
++            && !encodings.contains(&display)
++        {
++            encodings.push(display);
++        }
++        if let Ok(encoded) = serde_json::to_value(source) {
++            let encoded = match encoded {
++                serde_json::Value::String(value) => value,
++                value => value.to_string(),
++            };
++            if !encodings.contains(&encoded) {
++                encodings.push(encoded);
++            }
++        }
++    }
++    encodings
++}
++
+ fn memory_metric_tags<'a>(
+     version: MemoryVersion,
+     tags: &[(&'a str, &'a str)],
+@@ -135,6 +164,7 @@ fn build_session_telemetry(
+ }
+ 
+ impl MemoryStartupContext {
++    #[cfg(test)]
+     pub(crate) fn new(
+         thread_manager: Arc<ThreadManager>,
+         auth_manager: Arc<AuthManager>,
+@@ -142,6 +172,29 @@ impl MemoryStartupContext {
+         thread: Arc<CodexThread>,
+         config: &Config,
+         source: SessionSource,
++    ) -> Self {
++        Self::new_with_allowed_sources(
++            thread_manager,
++            auth_manager,
++            thread_id,
++            thread,
++            config,
++            source,
++            codex_rollout::INTERACTIVE_SESSION_SOURCES.clone(),
++            None,
++        )
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    pub(crate) fn new_with_allowed_sources(
++        thread_manager: Arc<ThreadManager>,
++        auth_manager: Arc<AuthManager>,
++        thread_id: ThreadId,
++        thread: Arc<CodexThread>,
++        config: &Config,
++        source: SessionSource,
++        allowed_sources: Vec<SessionSource>,
++        consolidation_permission_profile: Option<PermissionProfile>,
+     ) -> Self {
+         let provider = create_model_provider(
+             config.model_provider.clone(),
+@@ -155,6 +208,8 @@ impl MemoryStartupContext {
+             config,
+             source,
+             provider,
++            allowed_sources,
++            consolidation_permission_profile,
+         )
+     }
+ 
+@@ -176,9 +231,12 @@ impl MemoryStartupContext {
+             config,
+             source,
+             provider,
++            codex_rollout::INTERACTIVE_SESSION_SOURCES.clone(),
++            None,
+         )
+     }
+ 
++    #[allow(clippy::too_many_arguments)]
+     fn new_with_provider(
+         thread_manager: Arc<ThreadManager>,
+         auth_manager: Arc<AuthManager>,
+@@ -187,6 +245,8 @@ impl MemoryStartupContext {
+         config: &Config,
+         source: SessionSource,
+         provider: SharedModelProvider,
++        allowed_sources: Vec<SessionSource>,
++        consolidation_permission_profile: Option<PermissionProfile>,
+     ) -> Self {
+         let model = config.model.as_deref().unwrap_or("unknown");
+         let session_telemetry = build_session_telemetry(
+@@ -200,6 +260,8 @@ impl MemoryStartupContext {
+ 
+         Self {
+             version: config.memories.version,
++            allowed_sources: source_filter_encodings(&allowed_sources),
++            consolidation_permission_profile,
+             thread_id,
+             thread,
+             thread_manager,
+@@ -209,6 +271,14 @@ impl MemoryStartupContext {
+         }
+     }
+ 
++    pub(crate) fn allowed_sources(&self) -> &[String] {
++        &self.allowed_sources
++    }
++
++    pub(crate) fn consolidation_permission_profile(&self) -> Option<&PermissionProfile> {
++        self.consolidation_permission_profile.as_ref()
++    }
++
+     pub(crate) fn thread_id(&self) -> ThreadId {
+         self.thread_id
+     }
+@@ -459,3 +529,27 @@ impl MemoryStartupContext {
+         Ok(())
+     }
+ }
++
++#[cfg(test)]
++mod source_filter_tests {
++    use super::source_filter_encodings;
++    use codex_protocol::protocol::SessionSource;
++    use pretty_assertions::assert_eq;
++
++    #[test]
++    fn source_filters_include_canonical_custom_and_legacy_encoding() {
++        assert_eq!(
++            source_filter_encodings(&[SessionSource::Custom("nexus".into()), SessionSource::Exec]),
++            vec![
++                "nexus".to_owned(),
++                r#"{"custom":"nexus"}"#.to_owned(),
++                "exec".to_owned()
++            ],
++        );
++        assert_eq!(
++            source_filter_encodings(&[SessionSource::Custom("exec".into())]),
++            vec![r#"{"custom":"exec"}"#.to_owned()],
++        );
++        assert!(source_filter_encodings(&[]).is_empty());
++    }
++}
+diff --git a/codex-rs/memories/write/src/start.rs b/codex-rs/memories/write/src/start.rs
+index 102881cf6..33269e029 100644
+--- a/codex-rs/memories/write/src/start.rs
++++ b/codex-rs/memories/write/src/start.rs
+@@ -14,13 +14,57 @@ use codex_protocol::MemoryVersion;
+ use codex_protocol::ThreadId;
+ use codex_protocol::models::PermissionProfile;
+ use codex_protocol::protocol::SessionSource;
++use codex_rollout::INTERACTIVE_SESSION_SOURCES;
+ use std::sync::Arc;
++use std::sync::atomic::AtomicBool;
++use std::sync::atomic::Ordering;
+ use tracing::warn;
+ 
++/// Cooperative cancellation for a startup pipeline.
++///
++/// Cancellation stops before the next phase. An already-running phase is allowed
++/// to finish its normal lease and worker cleanup. Callers must keep awaiting the
++/// pipeline after cancelling; dropping or aborting its future is not graceful
++/// cancellation and can leave jobs leased until their normal expiry.
++#[derive(Clone, Debug, Default)]
++pub struct MemoryStartupCancellationToken(Arc<AtomicBool>);
++
++impl MemoryStartupCancellationToken {
++    pub fn cancel(&self) {
++        self.0.store(true, Ordering::Release);
++    }
++
++    pub fn is_cancelled(&self) -> bool {
++        self.0.load(Ordering::Acquire)
++    }
++}
++
++/// Host-specific startup policy. This changes candidate eligibility without
++/// changing the persisted source of any conversation.
++#[derive(Clone, Debug)]
++pub struct MemoryStartupOptions {
++    pub allowed_sources: Vec<SessionSource>,
++    /// Optional restricted, managed permissions for the consolidation worker.
++    /// `None` retains the original parent-profile behavior. Disabled, external,
++    /// unrestricted-filesystem, and network-enabled overrides are rejected.
++    pub consolidation_permission_profile: Option<PermissionProfile>,
++    pub cancellation: MemoryStartupCancellationToken,
++}
++
++impl Default for MemoryStartupOptions {
++    fn default() -> Self {
++        Self {
++            allowed_sources: INTERACTIVE_SESSION_SOURCES.clone(),
++            consolidation_permission_profile: None,
++            cancellation: MemoryStartupCancellationToken::default(),
++        }
++    }
++}
++
+ /// Starts the asynchronous startup memory pipeline for an eligible root session.
+ ///
+ /// The pipeline is skipped for ephemeral sessions, disabled feature flags, and
+-/// subagent sessions.
++/// subagent sessions. Existing hosts retain the interactive-source policy.
+ pub fn start_memories_startup_task(
+     thread_manager: Arc<ThreadManager>,
+     auth_manager: Arc<AuthManager>,
+@@ -36,6 +80,50 @@ pub fn start_memories_startup_task(
+     {
+         return;
+     }
++    let source = source.clone();
++    tokio::spawn(run_memories_startup_task_with_options(
++        thread_manager,
++        auth_manager,
++        thread_id,
++        thread,
++        config,
++        parent_permission_profile,
++        source,
++        MemoryStartupOptions::default(),
++    ));
++}
++
++/// Runs a single startup pipeline through extraction and consolidation cleanup.
++///
++/// Unlike the detached startup entry point, this future waits for the
++/// consolidation monitor, including its worker shutdown and lease handling.
++/// If worker shutdown times out, the original lease is retained until expiry.
++/// The source describes this session
++/// truthfully; `options.allowed_sources` only controls eligible stored inputs.
++/// An empty list allows no extraction sources. Existing retention, idle-age,
++/// memory-mode, lease, retry, and quota checks still apply.
++///
++/// Use the options' cancellation token and continue awaiting this future for
++/// graceful shutdown. Cancellation is observed at phase boundaries, not by
++/// aborting in-flight model requests or consolidation cleanup.
++#[allow(clippy::too_many_arguments)]
++pub async fn run_memories_startup_task_with_options(
++    thread_manager: Arc<ThreadManager>,
++    auth_manager: Arc<AuthManager>,
++    thread_id: ThreadId,
++    thread: Arc<CodexThread>,
++    config: Arc<Config>,
++    parent_permission_profile: PermissionProfile,
++    source: SessionSource,
++    options: MemoryStartupOptions,
++) {
++    if config.ephemeral
++        || !config.features.enabled(Feature::MemoryTool)
++        || source.is_non_root_agent()
++        || options.cancellation.is_cancelled()
++    {
++        return;
++    }
+ 
+     // Dual-write warms v2 while v1 is selected; it is no longer needed after cutover.
+     let versions = if config.memories.dual_write && config.memories.version == MemoryVersion::V1 {
+@@ -43,21 +131,27 @@ pub fn start_memories_startup_task(
+     } else {
+         vec![config.memories.version]
+     };
+-    for version in versions {
++    let pipelines = versions.into_iter().map(|version| {
+         let mut pipeline_config = config.as_ref().clone();
+         pipeline_config.memories.version = version;
+         let config = Arc::new(pipeline_config);
+         let auth_manager = Arc::clone(&auth_manager);
+         let parent_permission_profile = parent_permission_profile.clone();
+-        let context = Arc::new(MemoryStartupContext::new(
++        let context = Arc::new(MemoryStartupContext::new_with_allowed_sources(
+             Arc::clone(&thread_manager),
+             Arc::clone(&auth_manager),
+             thread_id,
+             Arc::clone(&thread),
+             config.as_ref(),
+             source.clone(),
++            options.allowed_sources.clone(),
++            options.consolidation_permission_profile.clone(),
+         ));
+-        tokio::spawn(async move {
++        let cancellation = options.cancellation.clone();
++        Box::pin(async move {
++            if cancellation.is_cancelled() {
++                return;
++            }
+             if context.memory_store().await.is_none() {
+                 warn!("state db unavailable for memories startup pipeline; skipping");
+                 return;
+@@ -73,10 +167,11 @@ pub fn start_memories_startup_task(
+                 warn!("failed seeding memory extension instructions: {err}");
+             }
+ 
+-            // Clean memories to make preserve DB size. This does not consume tokens so can be
+-            // done before the quota check.
++            // Pruning does not consume tokens and retains its original quota ordering.
+             phase1::prune(context.as_ref(), &config).await;
+-
++            if cancellation.is_cancelled() {
++                return;
++            }
+             if !guard::rate_limits_ok(&auth_manager, &config).await {
+                 context.counter(
+                     MEMORY_STARTUP,
+@@ -85,11 +180,20 @@ pub fn start_memories_startup_task(
+                 );
+                 return;
+             }
+-
+-            // Run phase 1.
+-            phase1::run(Arc::clone(&context), Arc::clone(&config)).await;
+-            // Run phase 2.
+-            phase2::run(context, config, parent_permission_profile).await;
+-        });
+-    }
++            if cancellation.is_cancelled() {
++                return;
++            }
++            Box::pin(phase1::run(Arc::clone(&context), Arc::clone(&config))).await;
++            if cancellation.is_cancelled() {
++                return;
++            }
++            Box::pin(phase2::run_and_wait(
++                context,
++                config,
++                parent_permission_profile,
++            ))
++            .await;
++        })
++    });
++    futures::future::join_all(pipelines).await;
+ }
+diff --git a/codex-rs/memories/write/src/startup_tests.rs b/codex-rs/memories/write/src/startup_tests.rs
+index 0167dfc6a..854f881af 100644
+--- a/codex-rs/memories/write/src/startup_tests.rs
++++ b/codex-rs/memories/write/src/startup_tests.rs
+@@ -62,6 +62,245 @@ use tokio::time::Instant;
+ #[path = "startup_dual_write_tests.rs"]
+ mod dual_write;
+ 
++#[test]
++fn startup_options_default_preserves_interactive_sources() {
++    let options = crate::MemoryStartupOptions::default();
++    assert_eq!(options.consolidation_permission_profile, None);
++    assert_eq!(
++        options.allowed_sources,
++        *codex_rollout::INTERACTIVE_SESSION_SOURCES
++    );
++    assert!(!options.allowed_sources.contains(&SessionSource::Exec));
++    assert!(
++        !options
++            .allowed_sources
++            .contains(&SessionSource::Custom("nexus".into()))
++    );
++    let cloned = options.cancellation.clone();
++    assert!(!cloned.is_cancelled());
++    options.cancellation.cancel();
++    assert!(cloned.is_cancelled());
++}
++
++#[tokio::test]
++async fn startup_options_extract_truthful_custom_source_without_enabling_exec() -> anyhow::Result<()>
++{
++    let server = start_mock_server().await;
++    let home = Arc::new(TempDir::new()?);
++    let test = build_test_codex(&server, Arc::clone(&home)).await?;
++    let db = test.codex.state_db().expect("state db enabled");
++    let custom_source = SessionSource::Custom("nexus".into());
++    let now = chrono::Utc::now() - chrono::Duration::hours(2);
++    let custom = seed_stage1_candidate_with_source(
++        db.as_ref(),
++        home.path(),
++        now,
++        "custom",
++        custom_source.clone(),
++    )
++    .await?;
++    let exec = seed_stage1_candidate_with_source(
++        db.as_ref(),
++        home.path(),
++        now,
++        "exec",
++        SessionSource::Exec,
++    )
++    .await?;
++    let provider = Arc::new(MockMemoryModelProvider::new(
++        test.config.model_provider.clone(),
++        Some(test.thread_manager.auth_manager()),
++    ));
++    let (default_context, config) = memory_startup_context_with_provider(&test, provider).await;
++    phase1::run(default_context, Arc::clone(&config)).await;
++    assert!(
++        db.memories()
++            .list_stage1_outputs_for_global(10)
++            .await?
++            .is_empty()
++    );
++
++    let empty_context = Arc::new(MemoryStartupContext::new_with_allowed_sources(
++        Arc::clone(&test.thread_manager),
++        test.thread_manager.auth_manager(),
++        test.session_configured.thread_id,
++        Arc::clone(&test.codex),
++        config.as_ref(),
++        custom_source.clone(),
++        vec![],
++        None,
++    ));
++    phase1::run(empty_context, Arc::clone(&config)).await;
++    assert!(
++        db.memories()
++            .list_stage1_outputs_for_global(10)
++            .await?
++            .is_empty()
++    );
++
++    let response = mount_sse_once(&server, sse(vec![
++        ev_response_created("resp-custom"),
++        ev_assistant_message("msg-custom", &json!({"raw_memory":"custom fact", "rollout_summary":"custom summary", "rollout_slug":"custom"}).to_string()),
++        ev_completed("resp-custom"),
++    ])).await;
++    let context = Arc::new(MemoryStartupContext::new_with_allowed_sources(
++        Arc::clone(&test.thread_manager),
++        test.thread_manager.auth_manager(),
++        test.session_configured.thread_id,
++        Arc::clone(&test.codex),
++        config.as_ref(),
++        custom_source.clone(),
++        vec![custom_source.clone()],
++        None,
++    ));
++    phase1::run(context, config).await;
++    assert_eq!(response.requests().len(), 1);
++    let outputs = db.memories().list_stage1_outputs_for_global(10).await?;
++    assert_eq!(outputs.len(), 1);
++    assert_eq!(outputs[0].thread_id, custom);
++    assert_eq!(
++        db.get_thread(custom).await?.expect("custom thread").source,
++        serde_json::to_string(&custom_source)?
++    );
++    assert_eq!(
++        db.get_thread(exec).await?.expect("exec thread").source,
++        SessionSource::Exec.to_string()
++    );
++    shutdown_test_codex(&test).await?;
++    Ok(())
++}
++
++#[tokio::test]
++async fn startup_options_cancelled_before_start_does_not_prepare_memory_root() -> anyhow::Result<()>
++{
++    let server = start_mock_server().await;
++    let home = Arc::new(TempDir::new()?);
++    let test = build_test_codex(&server, Arc::clone(&home)).await?;
++    let options = crate::MemoryStartupOptions::default();
++    options.cancellation.cancel();
++    run_startup_with_options(&test, options).await;
++    assert!(!home.path().join("memories").exists());
++    shutdown_test_codex(&test).await?;
++    Ok(())
++}
++
++#[cfg(unix)]
++#[tokio::test]
++async fn startup_options_cancel_during_extraction_finishes_lease_without_consolidating()
++-> anyhow::Result<()> {
++    let server = start_mock_server().await;
++    let home = Arc::new(TempDir::new()?);
++    let test = build_test_codex(&server, Arc::clone(&home)).await?;
++    let db = test.codex.state_db().expect("state db enabled");
++    let source = SessionSource::Custom("nexus".into());
++    let candidate = seed_stage1_candidate_with_source(
++        db.as_ref(),
++        home.path(),
++        chrono::Utc::now() - chrono::Duration::hours(2),
++        "cancel-phase-one",
++        source.clone(),
++    )
++    .await?;
++    let options = crate::MemoryStartupOptions {
++        allowed_sources: vec![source],
++        ..Default::default()
++    };
++    let cancellation = options.cancellation.clone();
++    let response = mount_sse_once_match(
++        &server,
++        move |_request: &wiremock::Request| {
++            cancellation.cancel();
++            true
++        },
++        sse(vec![
++            ev_response_created("resp-cancel-phase-one"),
++            ev_assistant_message("msg-cancel-phase-one", &json!({"raw_memory":"fact", "rollout_summary":"summary", "rollout_slug":"cancelled"}).to_string()),
++            ev_completed("resp-cancel-phase-one"),
++        ]),
++    ).await;
++    run_startup_with_options(&test, options).await;
++    assert_eq!(response.requests().len(), 1);
++    let outputs = db.memories().list_stage1_outputs_for_global(10).await?;
++    assert_eq!(outputs.len(), 1);
++    assert_eq!(outputs[0].thread_id, candidate);
++    assert!(
++        !home
++            .path()
++            .join("memories/phase2_workspace_diff.md")
++            .exists()
++    );
++    shutdown_test_codex(&test).await?;
++    Ok(())
++}
++
++#[tokio::test]
++async fn startup_options_awaits_consolidation_cleanup() -> anyhow::Result<()> {
++    let server = start_mock_server().await;
++    let home = Arc::new(TempDir::new()?);
++    let db = init_state_db(&home).await?;
++    let root = home.path().join("memories");
++    seed_stage1_output(
++        db.as_ref(),
++        home.path(),
++        chrono::Utc::now(),
++        "raw memory",
++        "summary",
++        "awaited",
++    )
++    .await?;
++    seed_required_memory_artifacts(&root).await?;
++    reset_git_repository(&root).await?;
++    let response = mount_sse_once(
++        &server,
++        sse(vec![
++            ev_response_created("resp-awaited"),
++            ev_assistant_message("msg-awaited", "consolidation complete"),
++            ev_completed("resp-awaited"),
++        ]),
++    )
++    .await;
++    let test = build_test_codex(&server, Arc::clone(&home)).await?;
++    run_startup_with_options(&test, crate::MemoryStartupOptions::default()).await;
++    assert_eq!(response.requests().len(), 1);
++    assert_eq!(
++        db.memories()
++            .try_claim_global_phase2_job(ThreadId::new(), 3600)
++            .await?,
++        Phase2JobClaimOutcome::SkippedCooldown
++    );
++    assert!(!root.join("phase2_workspace_diff.md").exists());
++    let request = response.requests().remove(0);
++    let child_id = ThreadId::from_string(
++        request.body_json()["client_metadata"]["thread_id"]
++            .as_str()
++            .expect("worker id"),
++    )?;
++    assert!(test.thread_manager.remove_thread(&child_id).await.is_none());
++    shutdown_test_codex(&test).await?;
++    Ok(())
++}
++
++async fn run_startup_with_options(test: &TestCodex, options: crate::MemoryStartupOptions) {
++    let snapshot = test.codex.config_snapshot().await;
++    let mut config = test.config.clone();
++    config
++        .features
++        .enable(Feature::MemoryTool)
++        .expect("feature allowed");
++    let permissions = config.permissions.effective_permission_profile();
++    crate::run_memories_startup_task_with_options(
++        Arc::clone(&test.thread_manager),
++        test.thread_manager.auth_manager(),
++        test.session_configured.thread_id,
++        Arc::clone(&test.codex),
++        Arc::new(config),
++        permissions,
++        snapshot.session_source,
++        options,
++    )
++    .await;
++}
++
+ #[tokio::test]
+ async fn memories_startup_creates_memory_root() -> anyhow::Result<()> {
+     let server = start_mock_server().await;
+@@ -1290,6 +1529,17 @@ async fn seed_stage1_candidate(
+     codex_home: &Path,
+     updated_at: chrono::DateTime<chrono::Utc>,
+     rollout_slug: &str,
++) -> anyhow::Result<ThreadId> {
++    seed_stage1_candidate_with_source(db, codex_home, updated_at, rollout_slug, SessionSource::Cli)
++        .await
++}
++
++async fn seed_stage1_candidate_with_source(
++    db: &codex_state::StateRuntime,
++    codex_home: &Path,
++    updated_at: chrono::DateTime<chrono::Utc>,
++    rollout_slug: &str,
++    source: SessionSource,
+ ) -> anyhow::Result<ThreadId> {
+     let thread_id = ThreadId::new();
+     let rollout_path = codex_home.join(format!("rollout-{thread_id}.jsonl"));
+@@ -1325,12 +1575,8 @@ async fn seed_stage1_candidate(
+     });
+     tokio::fs::write(&rollout_path, format!("{meta}\n{jsonl}\n")).await?;
+ 
+-    let mut metadata_builder = codex_state::ThreadMetadataBuilder::new(
+-        thread_id,
+-        rollout_path,
+-        updated_at,
+-        SessionSource::Cli,
+-    );
++    let mut metadata_builder =
++        codex_state::ThreadMetadataBuilder::new(thread_id, rollout_path, updated_at, source);
+     metadata_builder.cwd = codex_home.join(format!("workspace-{rollout_slug}"));
+     metadata_builder.model_provider = Some("test-provider".to_string());
+     metadata_builder.git_branch = Some(format!("branch-{rollout_slug}"));

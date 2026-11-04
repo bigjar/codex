@@ -1,0 +1,156 @@
+diff --git a/codex-rs/app-server/src/lib.rs b/codex-rs/app-server/src/lib.rs
+index 2469042c7..8219ef45e 100644
+--- a/codex-rs/app-server/src/lib.rs
++++ b/codex-rs/app-server/src/lib.rs
+@@ -124,6 +124,7 @@ mod filters;
+ mod fs_watch;
+ mod fuzzy_file_search;
+ mod gateway_oauth_notifications;
++pub mod host_runtime;
+ mod image_url;
+ pub mod in_process;
+ mod log_write_warning;
+diff --git a/codex-rs/app-server/src/message_processor.rs b/codex-rs/app-server/src/message_processor.rs
+index 54f81d160..815762753 100644
+--- a/codex-rs/app-server/src/message_processor.rs
++++ b/codex-rs/app-server/src/message_processor.rs
+@@ -346,24 +346,26 @@ impl MessageProcessor {
+                 codex_core::CodexAppsToolsCache::default(),
+                 session_source,
+                 environment_manager,
+-                thread_extensions(
+-                    config.as_ref(),
+-                    ThreadExtensionDependencies {
+-                        sample_responses: Arc::clone(&sample_responses),
+-                        event_sink: Arc::clone(&extension_event_sink),
+-                        auth_manager: auth_manager.clone(),
+-                        state_db: state_db.clone(),
+-                        analytics_events_client: analytics_events_client.clone(),
+-                        thread_manager: thread_manager.clone(),
+-                        goal_service: Arc::clone(&goal_service),
+-                        environment_manager: Arc::clone(&environment_manager_for_extensions),
+-                        executor_skill_provider: Arc::clone(&executor_skill_provider),
+-                        git_attribution_base_url: config.chatgpt_base_url.clone(),
+-                        http_client_factory: config.http_client_factory(),
+-                        queue_service: queue_service.clone(),
+-                        turn_start_admission: Some(Arc::clone(&turn_start_admission)),
+-                    },
+-                ),
++                crate::host_runtime::extensions_or_else(|| {
++                    thread_extensions(
++                        config.as_ref(),
++                        ThreadExtensionDependencies {
++                            sample_responses: Arc::clone(&sample_responses),
++                            event_sink: Arc::clone(&extension_event_sink),
++                            auth_manager: auth_manager.clone(),
++                            state_db: state_db.clone(),
++                            analytics_events_client: analytics_events_client.clone(),
++                            thread_manager: thread_manager.clone(),
++                            goal_service: Arc::clone(&goal_service),
++                            environment_manager: Arc::clone(&environment_manager_for_extensions),
++                            executor_skill_provider: Arc::clone(&executor_skill_provider),
++                            git_attribution_base_url: config.chatgpt_base_url.clone(),
++                            http_client_factory: config.http_client_factory(),
++                            queue_service: queue_service.clone(),
++                            turn_start_admission: Some(Arc::clone(&turn_start_admission)),
++                        },
++                    )
++                }),
+                 Arc::new(CodexHomeUserInstructionsProvider::new(
+                     config.codex_home.clone(),
+                 )),
+@@ -382,11 +384,13 @@ impl MessageProcessor {
+                     time_provider
+                 }),
+             );
++            let manager = crate::host_runtime::configure(manager);
+             match code_mode_session_provider {
+                 Some(provider) => manager.with_code_mode_session_provider(provider),
+                 None => manager,
+             }
+         });
++        crate::host_runtime::bind_manager(&thread_manager);
+         let model_catalog = Arc::new(crate::model_catalog::ModelCatalog::new(
+             config_manager.clone(),
+             startup_cwd,
+diff --git a/codex-rs/app-server/src/request_processors/turn_processor.rs b/codex-rs/app-server/src/request_processors/turn_processor.rs
+index 1ce59c4cf..6a7395e01 100644
+--- a/codex-rs/app-server/src/request_processors/turn_processor.rs
++++ b/codex-rs/app-server/src/request_processors/turn_processor.rs
+@@ -702,7 +702,7 @@ impl TurnRequestProcessor {
+             }
+         };
+ 
+-        if turn_has_input && started {
++        if turn_has_input && started && !crate::host_runtime::is_hosted() {
+             let config_snapshot = thread.config_snapshot().await;
+             if config_snapshot.is_primary_environment_configured() {
+                 codex_memories_write::start_memories_startup_task(
+diff --git a/codex-rs/app-server/src/host_runtime.rs b/codex-rs/app-server/src/host_runtime.rs
+new file mode 100644
+index 000000000..86dad64d2
+--- /dev/null
++++ b/codex-rs/app-server/src/host_runtime.rs
+@@ -0,0 +1,62 @@
++//! Explicit process-local host integration. Ordinary app-server startup is unchanged.
++use codex_core::{StartThreadOptions, ThreadManager, config::Config};
++use codex_extension_api::ExtensionRegistry;
++use std::sync::{Arc, OnceLock};
++
++/// Replaces inherited extensions and delegates background memory lifecycle to
++/// the host. This is an explicit startup choice, never an RPC/client setting.
++pub struct HostRuntime {
++    pub extensions: Arc<ExtensionRegistry<Config>>,
++    pub initialize_thread:
++        Arc<dyn Fn(&mut StartThreadOptions) -> codex_protocol::error::Result<()> + Send + Sync>,
++}
++
++static HOST: OnceLock<HostRuntime> = OnceLock::new();
++static OWNED_MANAGER: OnceLock<Arc<ThreadManager>> = OnceLock::new();
++
++/// Must be called once, before serving any clients. Not configurable over RPC.
++pub fn install(runtime: HostRuntime) -> Result<(), &'static str> {
++    HOST.set(runtime)
++        .map_err(|_| "app-server host runtime already installed")
++}
++
++pub(crate) fn is_hosted() -> bool {
++    HOST.get().is_some()
++}
++
++pub(crate) fn extensions_or_else(
++    ordinary: impl FnOnce() -> Arc<ExtensionRegistry<Config>>,
++) -> Arc<ExtensionRegistry<Config>> {
++    HOST.get()
++        .map(|host| host.extensions.clone())
++        .unwrap_or_else(ordinary)
++}
++
++pub(crate) fn configure(manager: ThreadManager) -> ThreadManager {
++    match HOST.get() {
++        Some(host) => {
++            let manager = manager.with_start_initializer(host.initialize_thread.clone());
++            manager
++        }
++        None => manager,
++    }
++}
++
++/// Drain actual core session shutdown hooks while the explicit host transport is available.
++/// Ordinary app-server callers never invoke this process-local lifecycle boundary.
++pub async fn shutdown_owned_threads(timeout: std::time::Duration) -> anyhow::Result<()> {
++    if let Some(manager) = OWNED_MANAGER.get() {
++        let report = manager.shutdown_all_threads_bounded(timeout).await;
++        anyhow::ensure!(
++            report.timed_out.is_empty() && report.submit_failed.is_empty(),
++            "hosted thread shutdown incomplete: {report:?}"
++        );
++    }
++    Ok(())
++}
++
++pub(crate) fn bind_manager(manager: &Arc<ThreadManager>) {
++    if HOST.get().is_some() {
++        let _ = OWNED_MANAGER.set(manager.clone());
++    }
++}

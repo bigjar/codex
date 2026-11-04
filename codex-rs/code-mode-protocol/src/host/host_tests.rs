@@ -37,6 +37,7 @@ use super::WireWaitOutcome;
 use super::WireWaitRequest;
 use crate::CodeModeSessionCellExecutionLimits;
 use crate::ExecuteRequest;
+use crate::RuntimeResponse;
 
 fn session_id() -> SessionId {
     SessionId::new("session-1").expect("valid session ID")
@@ -489,6 +490,7 @@ fn host_to_client_v1_variants_are_pinned() {
                     cell_id: cell_id("missing-cell"),
                     content_items: Vec::new(),
                     error_text: Some("cell not found".to_string()),
+                    result_buffered_for_ns: None,
                 }),
             },
             json!({
@@ -844,4 +846,21 @@ fn every_nested_v1_object_rejects_unknown_fields() {
         }))
         .is_err()
     );
+}
+
+#[test]
+fn installed_v1_result_accepts_only_the_additive_buffered_timing_field() {
+    let mut value = json!({"Result":{"cell_id":"cell-1","content_items":[],"error_text":null,"code_mode_host_duration_ns":1,"result_buffered_for_ns":0}});
+    let response: WireRuntimeResponse =
+        serde_json::from_value(value.clone()).expect("installed V1 optional timing");
+    let domain: RuntimeResponse = response.into();
+    assert!(matches!(
+        domain,
+        RuntimeResponse::Result {
+            error_text: None,
+            ..
+        }
+    ));
+    value["Result"]["unrecognized_execution_semantics"] = json!(true);
+    assert!(serde_json::from_value::<WireRuntimeResponse>(value).is_err());
 }

@@ -1,3 +1,4 @@
+const draftFixture=require('./draft-fixture.cjs')()
 // All APIs are fixtures; no business conversations, external services, or models are used.
 const {chromium} = require('playwright')
 const assert = require('node:assert/strict')
@@ -25,6 +26,8 @@ const fs = require('node:fs')
     let messages = [], runs = [], requests = []
     await page.addInitScript(() => {localStorage.clear(); localStorage.setItem('agent-thread','plugin-fixture')})
     await page.route('**/api/**', async route => {
+ if(await draftFixture(route))return
+
       const request = route.request(), url = new URL(request.url()), path = url.pathname
       let result = {}, status = 200
       if (path.startsWith('/api/integrations') && request.method() !== 'GET') mutations++
@@ -39,8 +42,8 @@ const fs = require('node:fs')
       else if (path === '/api/runs/stream') {
         const data = request.postDataJSON(); requests.push(data)
         messages.push({id:messages.length+1,role:'user',content:data.prompt},{id:messages.length+2,role:'assistant',content:'已收到插件引用。'})
-        const events = [{kind:'run_started',thread_id:data.thread_id,execution_mode:data.execution_mode},
-          {kind:'run_complete',thread_id:data.thread_id,message_id:messages.length,result:'已收到插件引用。',elapsed_ms:1}]
+        const events = [{kind:'run_started',run_id:`plugin-run-${requests.length}`,thread_id:data.thread_id,execution_mode:data.execution_mode},
+          {kind:'run_complete',run_id:`plugin-run-${requests.length}`,thread_id:data.thread_id,message_id:messages.length,result:'已收到插件引用。',elapsed_ms:1}]
         await route.fulfill({contentType:'application/x-ndjson',body:events.map(e=>JSON.stringify(e)).join('\n')+'\n'}); return
       } else if (path === '/api/integrations/plugins') {
         pluginReads++
@@ -54,7 +57,7 @@ const fs = require('node:fs')
     await page.goto(process.env.TEST_BASE_URL || 'http://127.0.0.1:8775/',{waitUntil:'networkidle'})
     const draft = page.getByLabel('描述你想完成的任务')
     const add = page.getByRole('button',{name:'添加内容',exact:true})
-    const picker = page.getByRole('dialog',{name:'添加插件',exact:true})
+    const picker = page.getByRole('dialog',{name:'添加内容',exact:true})
     const selected = page.getByLabel('已选择的插件', {exact:true})
     const choose = plugin => picker.getByRole('button',{name:'选择插件：'+plugin,exact:true})
     const send = page.getByRole('button',{name:'发送任务',exact:true})
@@ -109,6 +112,7 @@ const fs = require('node:fs')
     assert.equal(requests[0].permission_mode,'workspace-write')
     assert.equal(requests[0].workspace_id,'default')
     assert.equal(requests[0].execution_mode,'ptc')
+    await selected.waitFor({state:'hidden'})
     assert.equal(await selected.count(),0)
     assert.equal(await draft.inputValue(),'')
     assert.equal(await page.locator('.user-message .plugin-mention').count(),2)

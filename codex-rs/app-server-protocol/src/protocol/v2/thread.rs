@@ -1524,6 +1524,8 @@ pub enum ThreadListCwdFilter {
 #[serde(rename_all = "camelCase")]
 #[ts(rename_all = "camelCase", export_to = "v2/")]
 pub enum ThreadSourceKind {
+    /// Integration-defined session sources, such as a custom desktop host.
+    Custom,
     Cli,
     #[serde(rename = "vscode")]
     #[ts(rename = "vscode")]

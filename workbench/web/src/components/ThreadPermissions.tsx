@@ -1,0 +1,8 @@
+import {useEffect,useState} from 'react'
+type Grant={scope:'turn'|'session';paths:{path:string;access:'read'|'write'}[];network:boolean}
+export function ThreadPermissions({threadId}:{threadId:string|null}){
+ const [grants,setGrants]=useState<Grant[]>([]),[error,setError]=useState(''),[busy,setBusy]=useState(false)
+ useEffect(()=>{let active=true;setGrants([]);setError('');if(!threadId)return;const refresh=async()=>{try{const r=await fetch(`/api/threads/${encodeURIComponent(threadId)}/permissions`),v=await r.json();if(!r.ok)throw Error(v.detail||'无法读取权限');if(active){setGrants(v.grants||[]);setError('')}}catch(e){if(active)setError(String(e))}};void refresh();const timer=setInterval(()=>void refresh(),1500);return()=>{active=false;clearInterval(timer)}},[threadId])
+ if(!threadId)return null
+ return <section><details className="thread-permissions"><summary>本聊天额外权限{grants.length?` · ${grants.length}`:''}</summary>{grants.map((grant,index)=><div key={index}><strong>{grant.scope==='session'?'本聊天有效':'本轮有效'}</strong>{grant.paths.map((item,i)=><p key={i}>{item.access==='write'?'读写':'只读'}：<code>{item.path}</code></p>)}{grant.network?<p>网络访问</p>:null}</div>)}{!grants.length?<p>没有额外授权。</p>:<><p>重启工作台后失效。撤销会停止依赖这些权限的命令。</p><button disabled={busy} onClick={async()=>{setBusy(true);setError('');try{const r=await fetch(`/api/threads/${encodeURIComponent(threadId)}/permissions`,{method:'DELETE'}),v=await r.json();if(!r.ok)throw Error(v.detail||'撤销失败');setGrants(v.grants||[])}catch(e){setError(String(e))}finally{setBusy(false)}}}>撤销本聊天额外权限</button></>}{error?<p role="alert">{error}</p>:null}</details></section>
+}

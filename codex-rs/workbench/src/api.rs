@@ -1,8 +1,4 @@
-use crate::{
-    Workbench,
-    runtime::RunContext,
-    types::{ExecutionMode, Permission, RunRequest},
-};
+use crate::{Workbench, runtime::RunContext, types::RunRequest};
 use anyhow::{Result, ensure};
 use axum::{
     Router,
@@ -37,9 +33,40 @@ impl From<reqwest::Error> for ApiError {
 }
 
 pub fn router(app: Arc<Workbench>, web: std::path::PathBuf) -> Router {
-    Router::new()
+    let router = Router::new();
+    #[cfg(feature = "app-server")]
+    let router = router.route(
+        "/kernel-callback/{id}",
+        post(crate::runtime::app_server::callback),
+    );
+    #[cfg(feature = "app-server")]
+    let router = router.route(
+        "/memory-gateway/{id}/responses",
+        post(crate::memory_worker::responses)
+            .layer(axum::extract::DefaultBodyLimit::max(32_000_000)),
+    );
+    router
+        .route_service(
+            "/settings",
+            tower_http::services::ServeFile::new(web.join("index.html")),
+        )
+        .route_service(
+            "/settings/{*path}",
+            tower_http::services::ServeFile::new(web.join("index.html")),
+        )
+        .route(
+            "/api/remote-relay/{profile}/{generation}/{host}",
+            any(crate::remote_hosts::nested::relay),
+        )
+        .route(
+            "/api/remote-relay/{profile}/{generation}/{host}/{*tail}",
+            any(crate::remote_hosts::nested::relay),
+        )
         .route("/api/{*path}", any(dispatch))
-        .route("/gateway/{role}/responses", post(crate::gateway::responses))
+        .route(
+            "/gateway/{role}/responses",
+            post(crate::gateway::responses).layer(axum::extract::DefaultBodyLimit::max(32_000_000)),
+        )
         .fallback_service(
             tower_http::services::ServeDir::new(web).append_index_html_on_directories(true),
         )
@@ -55,15 +82,55 @@ async fn local_origin(
     request: Request<Body>,
     next: axum::middleware::Next,
 ) -> Response {
+    if let Some(expected) = request.headers().get("x-workbench-expected-host-id") {
+        match crate::navigation::host_identity(&app) {
+            Ok(identity) if expected.to_str().ok() == identity["host_id"].as_str() => {}
+            _ => {
+                return (
+                    StatusCode::CONFLICT,
+                    axum::Json(json!({"detail":"远端主机身份变化，请重新核对连接"})),
+                )
+                    .into_response();
+            }
+        }
+    }
+    if request.uri().path().starts_with("/api/")
+        && let Some(expected) = app.desktop_token.get()
+    {
+        let provided = request
+            .headers()
+            .get("x-workbench-desktop-token")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        let matches = provided.len() == expected.len()
+            && provided
+                .bytes()
+                .zip(expected.bytes())
+                .fold(0u8, |difference, (a, b)| difference | (a ^ b))
+                == 0;
+        if !matches {
+            return (
+                StatusCode::FORBIDDEN,
+                axum::Json(json!({"detail":"请从桌面客户端访问"})),
+            )
+                .into_response();
+        }
+    }
     let address = app.runtime.address.lock().await.clone();
     if !address.is_empty() {
         let port = address.rsplit(':').next().unwrap_or("");
-        let allowed = [
+        let mut allowed = vec![
             address.clone(),
             format!("localhost:{port}"),
             "127.0.0.1:5175".into(),
             "localhost:5175".into(),
         ];
+        if app.desktop_token.get().is_some()
+            && let Some(origin) = &app.public_origin
+        {
+            let authority = origin[url::Position::BeforeHost..url::Position::AfterPort].to_owned();
+            allowed.push(authority);
+        }
         let host = request
             .headers()
             .get(header::HOST)
@@ -73,7 +140,12 @@ async fn local_origin(
             .get(header::ORIGIN)
             .and_then(|v| v.to_str().ok());
         if host.is_some_and(|h| !allowed.iter().any(|a| a == h))
-            || origin.is_some_and(|o| !allowed.iter().any(|a| o == format!("http://{a}")))
+            || origin.is_some_and(|o| {
+                !allowed.iter().any(|a| o == format!("http://{a}"))
+                    && !app.public_origin.as_ref().is_some_and(|u| {
+                        app.desktop_token.get().is_some() && o == u.as_str().trim_end_matches('/')
+                    })
+            })
         {
             return (
                 StatusCode::FORBIDDEN,
@@ -92,6 +164,12 @@ async fn dispatch(State(app): State<Arc<Workbench>>, request: Request<Body>) -> 
             let status = if text.contains("正在运行")
                 || text.contains("已有运行")
                 || text.contains("请等待")
+                || text.contains("草稿版本冲突")
+                || text.contains("队列版本")
+                || text.contains("侧栏版本冲突")
+                || text.contains("读态版本冲突")
+                || text.contains("删除预览已变化")
+                || text.contains("项目移动预览已变化")
             {
                 StatusCode::CONFLICT
             } else if text.contains("不存在") {
@@ -106,6 +184,33 @@ async fn dispatch(State(app): State<Arc<Workbench>>, request: Request<Body>) -> 
 fn reply(value: Value) -> Response {
     axum::Json(value).into_response()
 }
+fn browser_thread(app: &Workbench, thread_id: &str, workspace: Option<&str>) -> Result<Value> {
+    let thread = app
+        .store
+        .entity("thread", thread_id)?
+        .ok_or_else(|| anyhow::anyhow!("会话不存在"))?;
+    ensure!(thread["role"].is_null(), "子任务不能使用浏览器面板");
+    ensure!(
+        workspace.is_some_and(|id| thread["workspace_id"] == id),
+        "浏览器会话不属于当前项目"
+    );
+    let project = app
+        .store
+        .entity("project", workspace.unwrap_or_default())?
+        .ok_or_else(|| anyhow::anyhow!("项目不存在"))?;
+    ensure!(
+        project["closed"] != true && thread["archived"] != true,
+        "项目或会话已关闭"
+    );
+    Ok(thread)
+}
+fn browser_busy(app: &Workbench, thread_id: &str) -> Result<bool> {
+    Ok(app
+        .store
+        .runs(Some(thread_id))?
+        .iter()
+        .any(|run| matches!(run["status"].as_str(), Some("running" | "waiting"))))
+}
 async fn handle(app: Arc<Workbench>, request: Request<Body>) -> Result<Response> {
     let method = request.method().as_str().to_string();
     let path = request
@@ -118,7 +223,14 @@ async fn handle(app: Arc<Workbench>, request: Request<Body>) -> Result<Response>
         url::form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
             .into_owned()
             .collect();
-    let bytes = axum::body::to_bytes(request.into_body(), 8_000_000).await?;
+    let body_limit = if path.starts_with("remote-handoff/") || path.contains("/remote-handoff/") {
+        16_000_000
+    } else if path.ends_with("/dev/media/transcribe") || path.ends_with("/dev/dictation") {
+        14_000_000
+    } else {
+        8_000_000
+    };
+    let bytes = axum::body::to_bytes(request.into_body(), body_limit).await?;
     let body: Value = if bytes.is_empty() {
         json!({})
     } else {
@@ -134,20 +246,531 @@ async fn handle(app: Arc<Workbench>, request: Request<Body>) -> Result<Response>
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let parts: Vec<_> = decoded.iter().map(String::as_str).collect();
     match (method.as_str(), parts.as_slice()) {
+        ("GET", ["host-identity"]) => Ok(reply(crate::navigation::host_identity(&app)?)),
+        #[cfg(feature = "app-server")]
+        (_, ["threads", id, "remote-handoff", rest @ ..]) => Ok(reply(
+            crate::runtime::app_server::workflows::remote::handle(app, id, &method, rest, body)
+                .await?,
+        )),
+        #[cfg(feature = "app-server")]
+        (_, ["remote-handoff", rest @ ..]) => Ok(reply(
+            crate::runtime::app_server::workflows::remote::receive(app, &method, rest, body)
+                .await?,
+        )),
+        ("POST", ["threads"]) => {
+            let _gate = app.configuration_gate.acquire().await?;
+            let project = body["workspace_id"].as_str().unwrap_or("default");
+            let scope = crate::workspace::Scope::resolve(&app, project, "")?;
+            crate::workspace::project_roots::check_reviewed_scope(&app, &scope, &body)?;
+            let id = body["id"]
+                .as_str()
+                .filter(|id| crate::types::valid_id(id))
+                .ok_or_else(|| anyhow::anyhow!("聊天标识无效"))?;
+            ensure!(
+                app.store.entity("deleted_thread", id)?.is_none(),
+                "聊天已永久删除，不存在可恢复的会话"
+            );
+            if let Some(thread) = app.store.entity("thread", id)? {
+                ensure!(thread["workspace_id"] == project, "聊天已绑定其他项目");
+                return Ok(reply(thread));
+            }
+            let thread = json!({"id":id,"title":"新聊天","pending_title":true,"workspace_id":scope.project,"isolation":"shared","created_at":crate::types::now(),"updated_at":crate::types::now(),"pinned":false,"archived":false});
+            app.store.put("thread", id, thread.clone())?;
+            Ok(reply(thread))
+        }
+        (_, ["computer-history", rest @ ..]) => {
+            let query = serde_json::to_value(&query)?;
+            Ok(reply(
+                crate::computer_history::handle(app, &method, rest, &body, &query).await?,
+            ))
+        }
+        (_, ["remote-hosts", rest @ ..]) => Ok(reply(
+            crate::remote_hosts::handle(app, &method, rest, body).await?,
+        )),
+        ("GET" | "POST", ["remote-bootstrap", "model-settings"]) => Ok(reply(
+            crate::remote_hosts::bootstrap_model_settings(app, &method, &body).await?,
+        )),
+        ("GET", ["threads", "search"]) => Ok(reply(crate::navigation::search(
+            &app,
+            query.get("q").map(String::as_str).unwrap_or(""),
+            query
+                .get("limit")
+                .map(|v| v.parse::<usize>())
+                .transpose()?
+                .unwrap_or(50),
+        )?)),
+        ("GET", ["runtime", "sidebar"]) => Ok(reply(crate::navigation::sidebar(&app)?)),
+        ("GET", ["runtime", "attention"]) => Ok(reply(crate::navigation::attention(&app)?)),
+        ("GET" | "PUT", ["runtime", "media-settings"]) => {
+            Ok(reply(crate::media::settings(&app, &method, &body).await?))
+        }
+        ("PUT", ["runtime", "sidebar"]) => {
+            let _gate = app.configuration_gate.acquire().await?;
+            Ok(reply(crate::navigation::save_sidebar(&app, &body)?))
+        }
+        ("GET", ["computer", thread_id]) => {
+            browser_thread(
+                &app,
+                thread_id,
+                query.get("workspace_id").map(String::as_str),
+            )?;
+            let mut response = reply(app.computer.panel(thread_id).await?);
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+            Ok(response)
+        }
+        ("POST", ["browser", thread_id, "images"]) => {
+            let thread = browser_thread(&app, thread_id, body["workspace_id"].as_str())?;
+            let scope = crate::workspace::Scope::resolve(
+                &app,
+                thread["workspace_id"].as_str().unwrap_or(""),
+                thread_id,
+            )?;
+            Ok(reply(
+                crate::image_search::handle(app, &scope, &body).await?,
+            ))
+        }
+        ("POST", ["computer", thread_id, "reference"]) => {
+            let _gate = app.configuration_gate.acquire().await?;
+            let thread = browser_thread(&app, thread_id, body["workspace_id"].as_str())?;
+            let scope = crate::workspace::Scope::resolve(
+                &app,
+                thread["workspace_id"].as_str().unwrap_or(""),
+                thread_id,
+            )?;
+            Ok(reply(
+                crate::computer::reference_payload(&app, &scope, &body).await?,
+            ))
+        }
+        ("POST", ["computer", thread_id, operation]) => {
+            let _gate = app.configuration_gate.acquire().await?;
+            browser_thread(&app, thread_id, body["workspace_id"].as_str())?;
+            ensure!(
+                !browser_busy(&app, thread_id)?,
+                "会话正在运行，请等待结束后操作桌面面板"
+            );
+            let value = match *operation {
+                "frontmost" => app.computer.inspect_frontmost(thread_id).await?,
+                "allow" => {
+                    app.computer
+                        .configure_access(&app, thread_id, &body)
+                        .await?
+                }
+                "permissions" => {
+                    ensure!(
+                        body.get("automatic").is_none() || body["automatic"].is_boolean(),
+                        "automatic 必须为布尔值"
+                    );
+                    app.computer
+                        .permissions(body["automatic"].as_bool().unwrap_or(false))
+                        .await?
+                }
+                "snapshot" => {
+                    ensure!(
+                        body.get("window_id").is_none() || body["window_id"].as_u64().is_some(),
+                        "窗口 ID 无效"
+                    );
+                    app.computer
+                        .inspect(
+                            thread_id,
+                            body["app_id"].as_str().unwrap_or(""),
+                            body["window_id"].as_u64(),
+                        )
+                        .await?
+                }
+                "acknowledge" => app.computer.acknowledge(&app, thread_id).await?,
+                _ => anyhow::bail!("桌面面板操作不存在"),
+            };
+            Ok(reply(value))
+        }
+        (
+            "GET",
+            [
+                "runtime",
+                "projects",
+                id,
+                "dev",
+                "artifacts",
+                "html-preview",
+            ],
+        ) => {
+            let scope = crate::workspace::Scope::resolve(
+                &app,
+                id,
+                query.get("thread_id").map(String::as_str).unwrap_or(""),
+            )?;
+            let (html, csp) =
+                crate::artifacts::html_preview(&app, &scope, &serde_json::to_value(&query)?)?;
+            let mut response = html.into_response();
+            let h = response.headers_mut();
+            h.insert(
+                header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("text/html; charset=utf-8"),
+            );
+            h.insert(
+                header::CONTENT_SECURITY_POLICY,
+                axum::http::HeaderValue::from_str(&csp)?,
+            );
+            h.insert(
+                header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+            h.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                axum::http::HeaderValue::from_static("nosniff"),
+            );
+            Ok(response)
+        }
+        (_, ["runtime", "projects", id, "dev", rest @ ..]) => {
+            let value = crate::workspace::handle(app, &method, id, rest, &query, body).await?;
+            let mut response = reply(value);
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+            Ok(response)
+        }
         ("GET", ["health"]) => Ok(reply(
-            json!({"status":"ok","graph":"embedded_codex","kernel":{"embedded":cfg!(feature="embedded")},"model":app.model.lock().await.public(),"execution_modes":["native","ptc"],"permissions":["read-only","workspace-write","full-access"],"memory":{"configured":true,"checkpointer":"Codex + SQLite"}}),
+            json!({"status":"ok","graph":"codex_app_server","kernel":{"embedded":false,"app_server":cfg!(feature="app-server"),"transport":"stdio"},"model":app.model.lock().await.public(),"js_runtime":app.runtime.js.status(),"node_repl":app.runtime.node_repl.status(),"execution_modes":["native","ptc"],"permissions":["read-only","workspace-write","full-access"],"memory":{"configured":true,"checkpointer":"Codex + SQLite"}}),
+        )),
+        ("GET", ["browser", thread_id]) => {
+            let thread = browser_thread(
+                &app,
+                thread_id,
+                query.get("workspace_id").map(String::as_str),
+            )?;
+            let session = crate::types::sha(
+                format!(
+                    "{}:{thread_id}",
+                    thread["workspace_id"].as_str().unwrap_or("default")
+                )
+                .as_bytes(),
+            );
+            let mut response = app
+                .browser
+                .view(
+                    &session,
+                    query.get("after").and_then(|value| value.parse().ok()),
+                    query.get("tab_id").map(String::as_str),
+                )
+                .await?;
+            response["result"]["busy"] = json!(browser_busy(&app, thread_id)?);
+            let mut response = reply(response);
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+            Ok(response)
+        }
+        (
+            "POST",
+            [
+                "browser",
+                thread_id,
+                operation @ ("control" | "downloads" | "capture" | "profile" | "external"
+                | "selection"),
+            ],
+        ) => {
+            let _gate = app.configuration_gate.acquire().await?;
+            let thread = browser_thread(&app, thread_id, body["workspace_id"].as_str())?;
+            let session = crate::types::sha(
+                format!(
+                    "{}:{thread_id}",
+                    thread["workspace_id"].as_str().unwrap_or("default")
+                )
+                .as_bytes(),
+            );
+            match *operation {
+                "external" => {
+                    ensure!(
+                        !browser_busy(&app, thread_id)?,
+                        "请等待运行结束后连接外部浏览器"
+                    );
+                    Ok(reply(app.browser.external(&session, &body).await?))
+                }
+                "selection" => {
+                    let view = body["view_id"]
+                        .as_str()
+                        .ok_or_else(|| anyhow::anyhow!("缺少画面标识"))?;
+                    let selected = app.browser.selection(&session, view).await?;
+                    ensure!(selected["ok"] == true, "页面选区不可用");
+                    let scope = crate::workspace::Scope::resolve(
+                        &app,
+                        thread["workspace_id"].as_str().unwrap_or(""),
+                        thread_id,
+                    )?;
+                    use base64::Engine;
+                    let created = crate::attachments::create(&app,&scope,&json!({"files":[{"name":"browser-selection.json","data":base64::engine::general_purpose::STANDARD.encode(selected["result"].to_string().as_bytes())}]})).await?;
+                    Ok(reply(
+                        json!({"ok":true,"attachment":created["attachments"][0]}),
+                    ))
+                }
+                "control" => {
+                    let action = body["action"].as_str().unwrap_or("");
+                    if action == "release" {
+                        ensure!(
+                            !browser_busy(&app, thread_id)?,
+                            "请等待当前运行结束后交还浏览器"
+                        );
+                    }
+                    let result = app.browser.control(&session, action).await?;
+                    if action == "takeover" {
+                        for run in app
+                            .store
+                            .active_runs()?
+                            .iter()
+                            .filter(|r| r["thread_id"] == *thread_id)
+                        {
+                            app.cancel_run(run["id"].as_str().unwrap_or("")).await?;
+                        }
+                    }
+                    Ok(reply(result))
+                }
+                "downloads" => {
+                    let action = body["action"].as_str().unwrap_or("list");
+                    if action == "delete" {
+                        ensure!(!browser_busy(&app, thread_id)?, "请等待运行结束后删除下载");
+                    }
+                    Ok(reply(
+                        app.browser
+                            .downloads(&session, action, body["download_id"].as_str())
+                            .await?,
+                    ))
+                }
+                "profile" => {
+                    ensure!(
+                        !browser_busy(&app, thread_id)?,
+                        "请等待运行结束后清理登录状态"
+                    );
+                    ensure!(body["action"] == "clear", "登录状态动作无效");
+                    let input = body["input_id"]
+                        .as_str()
+                        .filter(|s| crate::types::valid_id(s))
+                        .ok_or_else(|| anyhow::anyhow!("缺少操作标识"))?;
+                    Ok(reply(app.browser.clear_profile(&session, input).await?))
+                }
+                _ => {
+                    let view = body["view_id"]
+                        .as_str()
+                        .ok_or_else(|| anyhow::anyhow!("缺少画面标识"))?;
+                    let seq = body["frame_seq"]
+                        .as_u64()
+                        .ok_or_else(|| anyhow::anyhow!("缺少画面序号"))?;
+                    let frame = app.browser.capture_view(&session, view, seq).await?;
+                    ensure!(
+                        frame["ok"] == true && frame["result"]["image"].is_string(),
+                        "画面快照不可用"
+                    );
+                    let scope = crate::workspace::Scope::resolve(
+                        &app,
+                        thread["workspace_id"].as_str().unwrap_or(""),
+                        thread_id,
+                    )?;
+                    let created = crate::attachments::create(&app,&scope,&json!({"files":[{"name":format!("browser-frame-{seq}.jpg"),"data":frame["result"]["image"]}]})).await?;
+                    Ok(reply(
+                        json!({"ok":true,"attachment":created["attachments"][0],"source":{"url":frame["result"]["url"],"view_id":view,"frame_seq":seq}}),
+                    ))
+                }
+            }
+        }
+        ("POST", ["browser", thread_id, "input"]) => {
+            let _guard = app.configuration_gate.acquire().await?;
+            let thread = browser_thread(&app, thread_id, body["workspace_id"].as_str())?;
+            ensure!(
+                !browser_busy(&app, thread_id)?,
+                "模型正在运行，浏览器暂时仅可预览；请等待任务结束"
+            );
+            let input_id = body["input_id"]
+                .as_str()
+                .filter(|id| {
+                    !id.is_empty()
+                        && id.len() <= 100
+                        && id
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                })
+                .ok_or_else(|| anyhow::anyhow!("浏览器输入 ID 无效"))?;
+            let record_id = crate::types::sha(format!("{thread_id}:{input_id}").as_bytes());
+            let fingerprint = crate::types::sha(body.to_string().as_bytes());
+            if let Some(record) = app.store.entity("browser_input", &record_id)? {
+                if record["fingerprint"].is_string() {
+                    ensure!(
+                        record["fingerprint"] == fingerprint,
+                        "重复浏览器输入 ID 的内容不一致"
+                    );
+                }
+                ensure!(
+                    record["status"] == "completed",
+                    "此浏览器操作已发送但结果未知，请检查页面，不要重试"
+                );
+                return Ok(reply(record["response"].clone()));
+            }
+            let action = body["action"].as_str().unwrap_or("").to_string();
+            ensure!(
+                [
+                    "navigate",
+                    "reload",
+                    "back",
+                    "forward",
+                    "click",
+                    "scroll",
+                    "text",
+                    "key",
+                    "close",
+                    "tab_open",
+                    "tab_select",
+                    "tab_close",
+                    "upload"
+                ]
+                .contains(&action.as_str()),
+                "不支持的浏览器操作"
+            );
+            let session = crate::types::sha(
+                format!(
+                    "{}:{thread_id}",
+                    thread["workspace_id"].as_str().unwrap_or("default")
+                )
+                .as_bytes(),
+            );
+            // Store identity/status only: never persist passwords, typed text or frames.
+            let mut record = json!({"fingerprint":if action=="upload"{json!(fingerprint)}else{Value::Null},"id":record_id,"thread_id":thread_id,"action":action,"status":"sent","created_at":crate::types::now()});
+            let mut body = body;
+            if action == "upload" {
+                let scope = crate::workspace::Scope::resolve(
+                    &app,
+                    thread["workspace_id"].as_str().unwrap_or("default"),
+                    thread_id,
+                )?;
+                body["files"] = crate::browser_media::uploads(&app, &scope, &body).await?;
+                body.as_object_mut().map(|o| o.remove("paths"));
+            }
+            app.store.put("browser_input", &record_id, record.clone())?;
+            let response = app.browser.input(&session, body).await;
+            match response {
+                Ok(value) => {
+                    record["status"] = json!(if value["outcome_unknown"] == true {
+                        "unknown"
+                    } else {
+                        "completed"
+                    });
+                    record["response"] = json!({"ok":value["ok"],"result":{"open":value["result"]["open"]},"error":if value["ok"]==false{json!("此前浏览器操作失败，请查看页面")}else{Value::Null}});
+                    app.store.put("browser_input", &record_id, record)?;
+                    Ok(reply(value))
+                }
+                Err(error) => {
+                    record["status"] = json!("unknown");
+                    app.store.put("browser_input", &record_id, record)?;
+                    Err(error)
+                }
+            }
+        }
+        (_, ["model-capabilities", rest @ ..]) => Ok(reply(
+            crate::model_capabilities::handle(app, &method, rest, body).await?,
         )),
         ("GET", ["model-settings"]) => Ok(reply(app.model.lock().await.public())),
+        (_, ["composer-predictions", rest @ ..]) => {
+            let payload = if method == "GET" {
+                serde_json::to_value(&query)?
+            } else {
+                body
+            };
+            Ok(reply(
+                crate::composer_predictions::handle(app, &method, rest, payload).await?,
+            ))
+        }
         ("PUT", ["model-settings"]) => {
             let _gate = app.configuration_gate.acquire().await?;
             ensure!(!app.store.busy()?, "请等待运行结束后修改模型配置");
+            #[cfg(feature = "app-server")]
+            app.memory_worker.stop("修改模型配置").await?;
             let mut current = app.model.lock().await;
             let next = current.updated(body)?;
             next.save(&app.data)?;
             *current = next;
             Ok(reply(current.public()))
         }
+        (_, ["threads", id, "inputs", rest @ ..]) => Ok(reply(
+            crate::messaging::handle(app, id, &method, rest, body).await?,
+        )),
+        #[cfg(feature = "app-server")]
+        (_, ["threads", id, "workflow", rest @ ..]) => Ok(reply(
+            crate::runtime::app_server::workflows::handle(app, id, &method, rest, body).await?,
+        )),
+        #[cfg(feature = "app-server")]
+        ("GET", ["runtime", "sessions"]) => Ok(reply(
+            crate::runtime::app_server::sessions::list(
+                &app,
+                query.get("cursor").cloned(),
+                query
+                    .get("limit")
+                    .map(|v| v.parse::<u32>())
+                    .transpose()?
+                    .unwrap_or(50),
+                query.get("archived").is_some_and(|v| v == "true"),
+            )
+            .await?,
+        )),
+        #[cfg(feature = "app-server")]
+        ("GET", ["threads", id, "session"]) => Ok(reply(
+            crate::runtime::app_server::sessions::read(
+                &app,
+                id,
+                query.get("cursor").cloned(),
+                query
+                    .get("limit")
+                    .map(|v| v.parse::<u32>())
+                    .transpose()?
+                    .unwrap_or(20),
+            )
+            .await?,
+        )),
+        #[cfg(feature = "app-server")]
+        ("GET", ["threads", id, "read-state"]) => {
+            let _gate = app.configuration_gate.acquire().await?;
+            ensure!(app.store.entity("thread", id)?.is_some(), "聊天不存在");
+            crate::runtime::app_server::lifecycle::refresh_read_states(
+                &app,
+                &[id.to_string()],
+                true,
+            )
+            .await?;
+            Ok(reply(crate::runtime::app_server::lifecycle::read_state(
+                &app, id,
+            )?))
+        }
+        #[cfg(feature = "app-server")]
+        ("POST", ["threads", id, "project", "preview"]) => Ok(reply(
+            crate::runtime::app_server::lifecycle::move_preview(app, id, body).await?,
+        )),
+        #[cfg(feature = "app-server")]
+        ("POST", ["threads", id, "project"]) => Ok(reply(
+            crate::runtime::app_server::lifecycle::move_project(app, id, body).await?,
+        )),
+        #[cfg(feature = "app-server")]
+        ("GET", ["threads", id, "project", "operations", op]) => Ok(reply(
+            crate::runtime::app_server::lifecycle::move_operation(&app, id, op)?,
+        )),
+        #[cfg(feature = "app-server")]
+        ("POST", ["threads", id, "read-state"]) => Ok(reply(
+            crate::runtime::app_server::lifecycle::update_read_state(app, id, body).await?,
+        )),
+        #[cfg(feature = "app-server")]
+        ("POST", ["threads", id, "delete", "preview"]) => Ok(reply(
+            crate::runtime::app_server::lifecycle::delete_preview(app, id).await?,
+        )),
+        #[cfg(feature = "app-server")]
+        ("GET", ["threads", id, "delete", "operations", operation]) => Ok(reply(
+            crate::runtime::app_server::lifecycle::delete_operation(&app, id, operation)?,
+        )),
+        #[cfg(feature = "app-server")]
+        ("DELETE", ["threads", id]) => Ok(reply(
+            crate::runtime::app_server::lifecycle::delete_thread(app, id, body).await?,
+        )),
         ("GET", ["threads"]) => {
+            #[cfg(feature = "app-server")]
+            let _gate = app.configuration_gate.acquire().await?;
             let mut threads = app
                 .store
                 .entities("thread")?
@@ -160,15 +783,68 @@ async fn handle(app: Arc<Workbench>, request: Request<Body>) -> Result<Response>
                     .unwrap_or("")
                     .cmp(a["updated_at"].as_str().unwrap_or(""))
             });
+            let runs = app.store.active_runs()?;
+            #[cfg(feature = "app-server")]
+            crate::runtime::app_server::lifecycle::refresh_read_states(
+                &app,
+                &threads
+                    .iter()
+                    .filter_map(|t| t["id"].as_str().map(str::to_owned))
+                    .collect::<Vec<_>>(),
+                false,
+            )
+            .await?;
+            for thread in &mut threads {
+                #[cfg(feature = "app-server")]
+                {
+                    thread["read_state"] = crate::runtime::app_server::lifecycle::read_state(
+                        &app,
+                        thread["id"].as_str().unwrap_or(""),
+                    )?["read_state"]
+                        .clone();
+                    thread["kernel_session"] = crate::runtime::app_server::sessions::cached(
+                        &app,
+                        thread["id"].as_str().unwrap_or(""),
+                    )?;
+                }
+                if let Some(run) = runs.iter().find(|run| {
+                    run["thread_id"] == thread["id"]
+                        && matches!(run["status"].as_str(), Some("running" | "waiting"))
+                }) {
+                    thread["active_run"] = json!({"id":run["id"],"status":run["status"]});
+                }
+            }
             Ok(reply(json!({"threads":threads})))
         }
         ("GET", ["threads", id]) => {
+            #[cfg(feature = "app-server")]
+            let _gate = app.configuration_gate.acquire().await?;
             let thread = app
                 .store
                 .entity("thread", id)?
                 .ok_or_else(|| anyhow::anyhow!("会话不存在"))?;
-            let mut messages = app.store.messages(id)?;
+            #[cfg(feature = "app-server")]
+            let mut thread = thread;
+            #[cfg(feature = "app-server")]
+            {
+                crate::runtime::app_server::lifecycle::refresh_read_states(
+                    &app,
+                    &[id.to_string()],
+                    false,
+                )
+                .await?;
+                thread["read_state"] = crate::runtime::app_server::lifecycle::read_state(&app, id)?
+                    ["read_state"]
+                    .clone();
+            }
+            let mut messages = app.store.conversation_messages(id)?;
             for message in &mut messages {
+                if message["role"] == "user" {
+                    message["attachments"] = app
+                        .store
+                        .run(message["run_id"].as_str().unwrap_or(""))?["request"]["attachments"]
+                        .clone();
+                }
                 if message["role"] == "assistant" {
                     let rid = message["run_id"].as_str().unwrap_or("").to_string();
                     let run = app.store.run(&rid)?;
@@ -178,20 +854,70 @@ async fn handle(app: Arc<Workbench>, request: Request<Body>) -> Result<Response>
                         run["created_at"].as_str().unwrap_or(""),
                     )?;
                     message["elapsed_ms"] = json!(elapsed.num_milliseconds().max(0));
+                    message["delivery"] = app
+                        .store
+                        .entity("run_delivery", &rid)?
+                        .unwrap_or(Value::Null);
                     message["run_trace"] = json!({"events":app.store.events(&rid,-1)?,"notes":[],"tools":[],"outputs":[]});
                 }
             }
+            if let Some(imported) = app.store.entity("imported_transcript", id)? {
+                let mut prefix = imported["messages"].as_array().cloned().unwrap_or_default();
+                for (index, message) in prefix.iter_mut().enumerate() {
+                    message["id"] = json!(-1 - (index as i64));
+                    message["run_id"] = Value::Null;
+                    message["imported"] = json!(true);
+                }
+                prefix.append(&mut messages);
+                messages = prefix;
+            }
             let latest = app.store.runs(Some(id))?.into_iter().next();
+            let active = latest
+                .as_ref()
+                .filter(|run| matches!(run["status"].as_str(), Some("running" | "waiting")))
+                .cloned();
+            if let Some(run) = &active {
+                messages.retain(|message| {
+                    message["run_id"] != run["id"] || message["role"] != "assistant"
+                });
+            }
+            #[cfg(feature = "app-server")]
+            let native = crate::runtime::app_server::sessions::cached(&app, id)?;
+            #[cfg(feature = "app-server")]
+            let mut options =
+                crate::runtime::app_server::workflows::options(&app, id, latest.as_ref())?;
+            #[cfg(not(feature = "app-server"))]
+            let native = Value::Null;
+            #[cfg(not(feature = "app-server"))]
+            let mut options = latest
+                .as_ref()
+                .map(|r| r["request"].clone())
+                .unwrap_or(Value::Null);
+            if let Some(options) = options.as_object_mut() {
+                options.remove("operation");
+                // A reviewed directory fence belongs to one submission, not
+                // reusable chat defaults after a handoff or directory change.
+                options.remove("expected_workspace");
+                options.remove("expected_project_fingerprint");
+            }
             Ok(reply(
-                json!({"thread":thread,"messages":messages,"run_options":latest.as_ref().map(|r|r["request"].clone()),"memory":{"summary_count":0,"context_messages":messages.len()}}),
+                json!({"kernel_session":native,"thread":thread,"messages":messages,"active_run":active,"run_options":options,"memory":{"summary_count":0,"context_messages":messages.len()}}),
             ))
         }
         ("POST", ["runs", "stream"]) => {
             let request: RunRequest = serde_json::from_value(body)?;
             let rid = app.start_run(request, None).await?;
-            Ok(stream(app, &rid, -1))
+            let mut response = stream(app, &rid, -1);
+            response.headers_mut().insert(
+                "x-workbench-run-id",
+                axum::http::HeaderValue::from_str(&rid)?,
+            );
+            Ok(response)
         }
         ("GET", ["runs"]) => {
+            if let Some(thread) = query.get("thread_id") {
+                ensure!(app.store.entity("thread", thread)?.is_some(), "聊天不存在");
+            }
             let runs = app
                 .store
                 .runs(query.get("thread_id").map(String::as_str))?
@@ -205,6 +931,27 @@ async fn handle(app: Arc<Workbench>, request: Request<Body>) -> Result<Response>
         }
         ("GET", ["runs", id]) => {
             let mut run = app.store.run(id)?;
+            run["hook_phases"] = json!(
+                app.store
+                    .entities("plugin_hook_phase")?
+                    .into_iter()
+                    .filter(|p| p["run_id"] == *id)
+                    .collect::<Vec<_>>()
+            );
+            run["model_hooks"] = json!(
+                app.store
+                    .entities("plugin_hook_model")?
+                    .into_iter()
+                    .filter(|r| r["run_id"] == *id)
+                    .collect::<Vec<_>>()
+            );
+            run["async_hooks"] = json!(
+                app.store
+                    .entities("plugin_hook_async")?
+                    .into_iter()
+                    .filter(|p| p["run_id"] == *id)
+                    .collect::<Vec<_>>()
+            );
             run["interactions"] = json!(
                 app.store
                     .entities("interaction")?
@@ -225,6 +972,15 @@ async fn handle(app: Arc<Workbench>, request: Request<Body>) -> Result<Response>
                     .unwrap_or(-1),
             ))
         }
+        ("POST", ["runs", id, "hook-jobs", job, "context"]) => Ok(reply(
+            crate::plugin_hooks::asynchronous::prepare_context(&app, id, job, &body)?,
+        )),
+        ("POST", ["runs", id, "hook-jobs", job, "cancel"]) => {
+            app.store.run(id)?;
+            Ok(reply(
+                crate::plugin_hooks::asynchronous::cancel(&app, id, job).await?,
+            ))
+        }
         ("POST", ["runs", id, "cancel"]) => {
             app.cancel_run(id).await?;
             Ok(reply(json!({"cancelled":true})))
@@ -233,13 +989,99 @@ async fn handle(app: Arc<Workbench>, request: Request<Body>) -> Result<Response>
             let rid = app.resume_run(id, body["budget_tokens"].as_u64()).await?;
             Ok(reply(json!({"run_id":rid})))
         }
-        ("POST", ["approvals", id]) | ("POST", ["questions", id]) => {
-            ensure!(
-                app.store
-                    .entity("interaction", id)?
-                    .is_some_and(|v| v["status"] == "pending"),
-                "交互不存在或已结束"
+        ("POST", ["mcp-apps", id, "network-policy"]) => {
+            Ok(reply(crate::mcp_apps::approve_network(&app, id, &body)?))
+        }
+        ("POST", ["mcp-apps", id, "device-permissions"]) => Ok(reply(
+            crate::mcp_apps::approve_device_permissions(app, id, &body).await?,
+        )),
+        ("POST", ["mcp-apps", id, "device-view"]) => Ok(reply(
+            crate::mcp_apps::create_device_view(app, id, &body).await?,
+        )),
+        ("GET", ["mcp-apps", id, "device-status"]) => Ok(reply(
+            crate::mcp_apps::device_status(&app, id, &serde_json::to_value(&query)?).await?,
+        )),
+        ("GET", ["mcp-apps", id, "network-policy"]) => Ok(reply(crate::mcp_apps::network_policy(
+            &app,
+            id,
+            &serde_json::to_value(&query)?,
+        )?)),
+        ("GET", ["mcp-apps", id, "proxy"]) => {
+            let (html, csp) =
+                crate::mcp_apps::proxy_html(&app, id, &serde_json::to_value(&query)?)?;
+            let mut response = html.into_response();
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("text/html; charset=utf-8"),
             );
+            response.headers_mut().insert(
+                header::CONTENT_SECURITY_POLICY,
+                axum::http::HeaderValue::from_str(&csp)?,
+            );
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+            Ok(response)
+        }
+        ("GET", ["mcp-apps"]) => Ok(reply(
+            crate::mcp_apps::api(
+                &app,
+                &method,
+                None,
+                None,
+                &json!({"project_id":query.get("project_id"),"thread_id":query.get("thread_id")}),
+            )
+            .await?,
+        )),
+        ("POST", ["mcp-apps", id, action]) => Ok(reply(
+            crate::mcp_apps::api(&app, &method, Some(id), Some(action), &body).await?,
+        )),
+        ("GET" | "POST" | "PATCH", ["elicitations", id]) => {
+            let scope = if method == "GET" {
+                json!({"run_id":query.get("run_id"),"thread_id":query.get("thread_id")})
+            } else {
+                body
+            };
+            Ok(reply(
+                crate::mcp_elicitation::handle(&app, &method, id, &scope).await?,
+            ))
+        }
+        ("GET" | "DELETE", ["threads", id, "permissions"]) => {
+            app.store
+                .entity("thread", id)?
+                .ok_or_else(|| anyhow::anyhow!("聊天不存在"))?;
+            if method == "DELETE" {
+                app.runtime.permissions.revoke(id)?;
+                app.store.put(
+                    "permission_revocation",
+                    &crate::types::id("revocation"),
+                    json!({"thread_id":id,"at":crate::types::now()}),
+                )?;
+            }
+            Ok(reply(app.runtime.permissions.list(id)?))
+        }
+        ("POST", ["approvals", id]) | ("POST", ["questions", id]) => {
+            let interaction = app
+                .store
+                .entity("interaction", id)?
+                .filter(|v| v["status"] == "pending")
+                .ok_or_else(|| anyhow::anyhow!("交互不存在或已结束"))?;
+            let question = parts[0] == "questions";
+            ensure!(
+                interaction["kind"]
+                    == if question {
+                        "user_question"
+                    } else {
+                        "approval_request"
+                    },
+                "交互类型不匹配"
+            );
+            if question {
+                crate::interaction_tools::response(&interaction["payload"]["questions"], &body)?;
+            } else {
+                crate::permissions::validate_response(&interaction, &body)?;
+            }
             let sender = app
                 .runtime
                 .interactions
@@ -259,6 +1101,11 @@ async fn handle(app: Arc<Workbench>, request: Request<Body>) -> Result<Response>
                 .entities("project")?
                 .into_iter()
                 .map(|mut p| {
+                    p["permission_preset"] = crate::workspace::project_permissions::read(&p);
+                    if !p["folders"].is_array() {
+                        p["folders"] = json!([{"id":"primary","path":p["path"]}]);
+                        p["primary_folder_id"] = json!("primary");
+                    }
                     p["archived_count"] = json!(
                         threads
                             .iter()
@@ -275,7 +1122,18 @@ async fn handle(app: Arc<Workbench>, request: Request<Body>) -> Result<Response>
                 .collect::<Vec<_>>();
             Ok(reply(json!({"projects":projects})))
         }
+        ("POST", ["runtime", "projects", "projectless"]) => {
+            let _gate = app.configuration_gate.acquire().await?;
+            Ok(reply(crate::workspace::projectless(&app)?))
+        }
+        ("PATCH", ["runtime", "projects", id, "permissions"]) => {
+            let _gate = app.configuration_gate.acquire().await?;
+            Ok(reply(crate::workspace::project_permissions::save(
+                &app, id, &body,
+            )?))
+        }
         ("POST", ["runtime", "projects"]) => {
+            let _gate = app.configuration_gate.acquire().await?;
             let raw = body["path"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("请输入项目路径"))?;
@@ -285,12 +1143,14 @@ async fn handle(app: Arc<Workbench>, request: Request<Body>) -> Result<Response>
             );
             let root = std::fs::canonicalize(raw)?;
             ensure!(root.is_dir(), "项目必须是文件夹");
+            ensure!(!root.starts_with(&app.data), "不能将运行数据作为项目目录");
             let existing = app
                 .store
                 .entities("project")?
                 .into_iter()
                 .find(|v| v["path"].as_str() == root.to_str());
             let mut item=existing.unwrap_or_else(||json!({"id":crate::types::id("project"),"name":root.file_name().unwrap_or_default().to_string_lossy(),"path":root,"description":"","pinned":false,"section":"","available":true}));
+            crate::workspace::project_roots::configure(&app, &mut item, &body).await?;
             item["closed"] = json!(false);
             let id = item["id"]
                 .as_str()
@@ -319,10 +1179,12 @@ async fn handle(app: Arc<Workbench>, request: Request<Body>) -> Result<Response>
             anyhow::bail!("请手动输入项目目录")
         }
         ("PATCH", ["runtime", "projects", id]) => {
+            let _gate = app.configuration_gate.acquire().await?;
             let mut item = app
                 .store
                 .entity("project", id)?
                 .ok_or_else(|| anyhow::anyhow!("项目不存在"))?;
+            crate::workspace::project_roots::configure(&app, &mut item, &body).await?;
             for key in ["name", "description", "pinned", "section"] {
                 if let Some(value) = body.get(key) {
                     item[key] = value.clone();
@@ -336,11 +1198,13 @@ async fn handle(app: Arc<Workbench>, request: Request<Body>) -> Result<Response>
             Ok(reply(json!({"saved":true})))
         }
         ("DELETE", ["runtime", "projects", id]) => {
+            let _gate = app.configuration_gate.acquire().await?;
             let mut p = app
                 .store
                 .entity("project", id)?
                 .ok_or_else(|| anyhow::anyhow!("项目不存在"))?;
             p["closed"] = json!(true);
+            app.terminals.close_project(id).await;
             app.store.put("project", id, p)?;
             Ok(reply(json!({"closed":true})))
         }
@@ -354,14 +1218,25 @@ async fn handle(app: Arc<Workbench>, request: Request<Body>) -> Result<Response>
             );
             let restore = body["restore"] == true;
             let mut count = 0;
-            for mut t in app.store.entities("thread")? {
+            for t in app.store.entities("thread")? {
                 if t["workspace_id"] == *id {
-                    t["archived"] = json!(!restore);
                     let tid = t["id"]
                         .as_str()
                         .ok_or_else(|| anyhow::anyhow!("会话标识无效"))?
                         .to_string();
-                    app.store.put("thread", &tid, t)?;
+                    #[cfg(feature = "app-server")]
+                    crate::runtime::app_server::lifecycle::update(
+                        app.clone(),
+                        &tid,
+                        json!({"archived":!restore}),
+                    )
+                    .await?;
+                    #[cfg(not(feature = "app-server"))]
+                    {
+                        let mut t = t;
+                        t["archived"] = json!(!restore);
+                        app.store.put("thread", &tid, t)?;
+                    }
                     count += 1;
                 }
             }
@@ -386,85 +1261,76 @@ async fn handle(app: Arc<Workbench>, request: Request<Body>) -> Result<Response>
             Ok(reply(json!({"opened":true})))
         }
         ("GET", ["runtime", "projects", id, "files"]) => {
-            let p = app
-                .store
-                .entity("project", id)?
-                .ok_or_else(|| anyhow::anyhow!("项目不存在"))?;
-            let mut root = std::path::PathBuf::from(p["path"].as_str().unwrap_or(""));
-            if let Some(tid) = query.get("thread_id")
-                && let Some(run) = app.store.runs(Some(tid))?.first()
-            {
-                ensure!(run["request"]["workspace_id"] == *id, "会话不属于项目");
-                root = std::path::PathBuf::from(run["request"]["workspace"].as_str().unwrap_or(""));
-            }
-            let raw = query.get("path").map(String::as_str).unwrap_or(".");
-            let selected = crate::policy::safe_path(&root, &app.data, raw, Permission::ReadOnly)?;
-            if selected.is_file() {
-                let bytes = std::fs::read(&selected)?;
-                ensure!(bytes.len() <= 240000, "文件过大");
-                Ok(reply(
-                    json!({"path":raw,"type":"file","content":String::from_utf8(bytes)?}),
-                ))
-            } else {
-                let mut entries = Vec::new();
-                for e in std::fs::read_dir(&selected)? {
-                    let e = e?;
-                    if crate::policy::safe_path(
-                        &root,
-                        &app.data,
-                        &e.path().to_string_lossy(),
-                        Permission::ReadOnly,
-                    )
-                    .is_err()
-                    {
-                        continue;
-                    }
-                    entries.push(json!({"name":e.file_name().to_string_lossy(),"path":e.path().strip_prefix(&root)?.to_string_lossy(),"directory":e.file_type()?.is_dir(),"type":if e.file_type()?.is_dir(){"directory"}else{"file"}}));
-                    if entries.len() >= 1000 {
-                        break;
-                    }
-                }
-                Ok(reply(
-                    json!({"path":raw,"type":"directory","entries":entries}),
-                ))
-            }
+            let scope = crate::workspace::Scope::resolve(
+                &app,
+                id,
+                query.get("thread_id").map(String::as_str).unwrap_or(""),
+            )?;
+            Ok(reply(crate::workspace::file_view(
+                &app,
+                &scope,
+                query.get("path").map(String::as_str).unwrap_or("."),
+            )?))
         }
         ("PATCH", ["runtime", "threads", id]) => {
-            let mut t = app
-                .store
-                .entity("thread", id)?
-                .ok_or_else(|| anyhow::anyhow!("会话不存在"))?;
-            ensure!(
-                !app.store
-                    .runs(Some(id))?
-                    .iter()
-                    .any(|r| matches!(r["status"].as_str(), Some("running" | "waiting"))),
-                "请等待会话运行结束"
-            );
-            for key in ["pinned", "archived"] {
-                if let Some(v) = body.get(key) {
-                    t[key] = v.clone();
+            #[cfg(feature = "app-server")]
+            return Ok(reply(
+                crate::runtime::app_server::lifecycle::update(app.clone(), id, body).await?,
+            ));
+            #[cfg(not(feature = "app-server"))]
+            {
+                let mut t = app
+                    .store
+                    .entity("thread", id)?
+                    .ok_or_else(|| anyhow::anyhow!("会话不存在"))?;
+                ensure!(
+                    !app.store
+                        .runs(Some(id))?
+                        .iter()
+                        .any(|r| matches!(r["status"].as_str(), Some("running" | "waiting"))),
+                    "请等待会话运行结束"
+                );
+                for key in ["pinned", "archived"] {
+                    if let Some(v) = body.get(key) {
+                        t[key] = v.clone();
+                    }
                 }
+                app.store.put("thread", id, t)?;
+                Ok(reply(json!({"saved":true})))
             }
-            app.store.put("thread", id, t)?;
-            Ok(reply(json!({"saved":true})))
         }
         ("GET", ["runtime", "options"]) => {
+            let catalog = app
+                .model
+                .lock()
+                .await
+                .catalog()?
+                .iter()
+                .map(crate::config::ModelSettings::public)
+                .collect::<Vec<_>>();
             let model = app.model.lock().await.public();
-            let profiles = app.store.entity("config", "profiles")?.unwrap_or(json!({}));
-            let roles:Value=["main","summary","research","code","tests","review"].into_iter().map(|role|(role.to_string(),json!({"model":profiles[role]["model"].as_str().unwrap_or(model["model"].as_str().unwrap_or(""))}))).collect();
+            let mut profiles = app.store.entity("config", "profiles")?.unwrap_or(json!({}));
+            if let Some(profiles) = profiles.as_object_mut() {
+                profiles.retain(|role, _| matches!(role.as_str(), "main" | "review"));
+            }
+            let roles:Value=["main","review"].into_iter().map(|role|(role.to_string(),json!({"model":profiles[role]["model"].as_str().unwrap_or(model["model"].as_str().unwrap_or(""))}))).collect();
             Ok(reply(
-                json!({"workspaces":app.store.entities("project")?.iter().map(|p|json!({"id":p["id"],"path":p["path"]})).collect::<Vec<_>>(),"profiles":profiles,"models":{"roles":roles}}),
+                json!({"workspaces":app.store.entities("project")?.iter().map(|p|json!({"id":p["id"],"path":p["path"]})).collect::<Vec<_>>(),"profiles":profiles,"models":{"roles":roles,"catalog":catalog}}),
             ))
         }
+        ("GET", ["runtime", "activity"]) => Ok(reply(app.store.activity()?)),
+        ("GET", ["runtime", "voice-targets"]) => Ok(reply(
+            crate::media::voice_targets::read(&app, &query).await?,
+        )),
+        ("GET" | "POST", ["runtime", "voice-lease"]) => Ok(reply(
+            crate::media::voice_lease::handle(&app, &method, &body).await?,
+        )),
         ("PUT", ["runtime", "profiles"]) => {
             let _gate = app.configuration_gate.acquire().await?;
             ensure!(!app.store.busy()?, "请等待运行结束");
             ensure!(
-                body.as_object().is_some_and(|o| o.keys().all(|k| matches!(
-                    k.as_str(),
-                    "main" | "summary" | "research" | "code" | "tests" | "review"
-                ))),
+                body.as_object()
+                    .is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "main" | "review"))),
                 "角色配置无效"
             );
             ensure!(
@@ -481,6 +1347,96 @@ async fn handle(app: Arc<Workbench>, request: Request<Body>) -> Result<Response>
             );
             app.store.put("config", "profiles", body)?;
             Ok(reply(json!({"saved":true})))
+        }
+        ("GET", ["runtime", "local-memory"]) => Ok(reply(crate::local_memory::view(&app, None)?)),
+        ("PUT", ["runtime", "local-memory"]) => {
+            let _gate = app.configuration_gate.acquire().await?;
+            ensure!(!app.store.busy()?, "请等待运行结束");
+            let settings: crate::local_memory::MemorySettings = serde_json::from_value(body)?;
+            settings.validate()?;
+            #[cfg(feature = "app-server")]
+            app.memory_worker.stop("修改记忆设置").await?;
+            let value = crate::local_memory::save_settings(&app, settings)?;
+            #[cfg(feature = "app-server")]
+            app.memory_worker.changed.notify_one();
+            Ok(reply(value))
+        }
+        #[cfg(feature = "app-server")]
+        ("GET", ["runtime", "local-memory", "jobs"]) => {
+            Ok(reply(json!({"jobs":app.store.entities("memory_job")?})))
+        }
+        #[cfg(feature = "app-server")]
+        ("POST", ["runtime", "local-memory", "run"]) => Ok(reply(
+            json!({"id":crate::memory_worker::trigger(&app).await?}),
+        )),
+        #[cfg(feature = "app-server")]
+        ("POST", ["runtime", "local-memory", "cancel"]) => {
+            let _gate = app.configuration_gate.acquire().await?;
+            app.memory_worker.stop("用户取消").await?;
+            Ok(reply(json!({"cancelled":true})))
+        }
+        #[cfg(feature = "app-server")]
+        ("POST", ["runtime", "local-memory", "reset"]) => {
+            ensure!(body["confirmed"] == true, "请先确认删除记忆");
+            crate::memory_worker::reset(&app).await?;
+            Ok(reply(json!({"deleted":true})))
+        }
+        ("GET", ["threads", thread, "local-memory"]) => {
+            ensure!(crate::types::valid_id(thread), "聊天标识无效");
+            Ok(reply(
+                crate::local_memory::current_view(&app, thread).await?,
+            ))
+        }
+        ("PUT", ["threads", thread, "local-memory"]) => {
+            let _gate = app.configuration_gate.acquire().await?;
+            ensure!(crate::types::valid_id(thread), "聊天标识无效");
+            let locked = app.store.entity("local_memory_binding", thread)?.is_some()
+                || !app.store.runs(Some(thread))?.is_empty();
+            ensure!(
+                !locked || body.get("use_memories").is_none(),
+                "对话开始后无法更改使用记忆选项"
+            );
+            ensure!(body.is_object(), "记忆偏好必须为对象");
+            let mut patch = body.clone();
+            if !locked {
+                let saved = app
+                    .store
+                    .entity("local_memory_preferences", thread)?
+                    .unwrap_or(json!({}));
+                for key in ["use_memories", "generate_memories"] {
+                    if body.get(key).is_none()
+                        && let Some(value) = saved.get(key)
+                    {
+                        patch[key] = value.clone();
+                    }
+                }
+            }
+            let preferences: crate::local_memory::ChatPreferences = serde_json::from_value(patch)?;
+            if locked {
+                let mut binding = crate::local_memory::binding(&app, thread)?;
+                if let Some(generate) = preferences.generate_memories {
+                    #[cfg(feature = "app-server")]
+                    {
+                        app.memory_worker.stop("修改聊天记忆资格").await?;
+                        crate::runtime::memory::set_generation(&app, thread, generate).await?;
+                    }
+                    binding.generate_memories = generate;
+                    app.store.put(
+                        "local_memory_binding",
+                        thread,
+                        serde_json::to_value(binding)?,
+                    )?;
+                }
+                Ok(reply(
+                    crate::local_memory::current_view(&app, thread).await?,
+                ))
+            } else {
+                Ok(reply(crate::local_memory::save_preferences(
+                    &app,
+                    thread,
+                    preferences,
+                )?))
+            }
         }
         ("GET", ["runtime", "memories"]) => Ok(reply(
             json!({"memories":crate::integrations::memories(&app,query.get("workspace_id").map(String::as_str).unwrap_or("default"),query.get("query").map(String::as_str).unwrap_or(""))?}),
@@ -516,20 +1472,25 @@ async fn handle(app: Arc<Workbench>, request: Request<Body>) -> Result<Response>
             Ok(reply(json!({"deleted":true})))
         }
         ("GET", ["scheduled-tasks"]) => Ok(reply(json!({"tasks":app.store.entities("schedule")?}))),
-        ("PATCH", ["scheduled-tasks", id]) => {
-            let mut item = app
-                .store
-                .entity("schedule", id)?
-                .ok_or_else(|| anyhow::anyhow!("定时任务不存在"))?;
-            item["enabled"] = body["enabled"].clone();
-            item["updated_at"] = json!(crate::types::now());
-            app.store.put("schedule", id, item.clone())?;
-            Ok(reply(json!({"task":item})))
-        }
+        ("POST", ["scheduled-tasks"]) => Ok(reply(
+            json!({"task":crate::schedules::save(&app,None,&body,None).await?}),
+        )),
+        ("PATCH", ["scheduled-tasks", id]) => Ok(reply(
+            json!({"task":crate::schedules::save(&app,Some(id),&body,None).await?}),
+        )),
         ("DELETE", ["scheduled-tasks", id]) => {
-            ensure!(app.store.delete("schedule", id)?, "定时任务不存在");
+            crate::schedules::remove(&app, id, None).await?;
             Ok(reply(json!({"deleted":true})))
         }
+        ("POST", ["scheduled-tasks", id, "cancel"]) => Ok(reply(
+            json!({"task":crate::schedules::cancel(&app,id).await?}),
+        )),
+        ("GET", ["schedule-notices"]) => Ok(reply(
+            json!({"notices":app.store.entities("schedule_notice")?}),
+        )),
+        ("POST", ["schedule-notices", id, "read"]) => Ok(reply(
+            json!({"notice":crate::schedules::acknowledge(&app,id).await?}),
+        )),
         (_, ["integrations", ..]) => integration_api(app, &method, &parts[1..], &query, body).await,
         (_, ["runtime", "worktrees", ..]) => worktree_api(app, &method, &parts[2..], body).await,
         _ => anyhow::bail!("接口不存在：{method} {path}"),
@@ -544,6 +1505,7 @@ pub fn stream(app: Arc<Workbench>, rid: &str, after: i64) -> Response {
             if done {
                 return None;
             }
+            let mut ticks = 0;
             loop {
                 let notified = app.runtime.changed.notified();
                 let events = app.store.events(&rid, after).unwrap_or_default();
@@ -568,7 +1530,15 @@ pub fn stream(app: Arc<Workbench>, rid: &str, after: i64) -> Response {
                 {
                     return None;
                 }
-                tokio::select! {_=notified=>{},_=tokio::time::sleep(std::time::Duration::from_millis(250))=>{}}
+                tokio::select! {_=notified=>{},_=tokio::time::sleep(std::time::Duration::from_millis(250))=>{ticks+=1;}}
+                if ticks >= 40 {
+                    return Some((
+                        Ok::<Bytes, std::io::Error>(Bytes::from(
+                            "{\"kind\":\"stream_heartbeat\"}\n",
+                        )),
+                        (app, rid, after, false),
+                    ));
+                }
             }
         },
     );
@@ -595,8 +1565,70 @@ async fn integration_api(
         .map(String::as_str)
         .unwrap_or("default");
     match (method, parts) {
+        (_, ["skillhub", rest @ ..]) => Ok(reply(
+            crate::skillhub::handle(&app, method, rest, query, body).await?,
+        )),
+        (_, ["package-sources", rest @ ..]) => {
+            ensure!(
+                !query.contains_key("workspace_id"),
+                "插件来源请在全局范围管理"
+            );
+            let body = if method == "GET" {
+                serde_json::to_value(query)?
+            } else {
+                body
+            };
+            Ok(reply(
+                crate::plugin_sources::handle(app, method, rest, body).await?,
+            ))
+        }
+        #[cfg(feature = "app-server")]
+        ("POST", ["reconcile"]) => Ok(reply(
+            crate::runtime::app_server::native_plugins::reconcile(&app).await?,
+        )),
+        ("GET", ["operations"]) => {
+            let mut operations = app.store.entities("integration_operation")?;
+            #[cfg(feature = "app-server")]
+            {
+                operations = operations
+                    .iter()
+                    .map(crate::runtime::app_server::native_plugins::public_operation)
+                    .collect();
+            }
+            for operation in &mut operations {
+                if let Some(object) = operation.as_object_mut() {
+                    object.remove("desired_snapshot");
+                    object.remove("previous_snapshot");
+                }
+            }
+            Ok(reply(json!({"operations":operations})))
+        }
+        #[cfg(feature = "app-server")]
+        (
+            "POST",
+            [
+                "operations",
+                id,
+                action @ ("inspect" | "resolve" | "repair"),
+            ],
+        ) => Ok(reply(
+            crate::runtime::app_server::native_plugins::recover_operation(app, id, action, body)
+                .await?,
+        )),
         ("GET", ["connectors"]) => Ok(reply(
             json!({"connectors":app.store.entities("connector")?.into_iter().map(crate::integrations::public_connector).collect::<Vec<_>>()}),
+        )),
+        ("GET", ["hooks"]) => Ok(reply(
+            json!({"hooks":crate::plugin_hooks::snapshot(&app,query.get("workspace_id").map(String::as_str).unwrap_or("default"))?}),
+        )),
+        ("PUT", ["plugins", id, "hooks"]) => Ok(reply(
+            crate::plugin_hooks::configure(
+                &app,
+                body["project_id"].as_str().unwrap_or("default"),
+                id,
+                &body,
+            )
+            .await?,
         )),
         ("GET", ["plugins"]) => Ok(reply(
             json!({"installed":crate::integrations::active_plugins(&app,query.get("workspace_id").map(String::as_str).unwrap_or("__global__"))?,"catalog":serde_json::from_str::<Value>(include_str!("plugin_catalog.json"))?,"errors":[]}),
@@ -615,82 +1647,109 @@ async fn integration_api(
                 id.to_string()
             } else {
                 let cid = crate::types::id("connector");
-                app.store.put("connector",&cid,json!({"id":cid,"name":body["name"],"url":body["url"],"token":body["token"].as_str().unwrap_or(""),"connected":false,"tools":[],"error":"","revision":crate::types::id("revision")}))?;
+                let connector = crate::integrations::configure_connection(
+                    &app,
+                    json!({"id":cid,"name":body["name"],"tools":[],"error":""}),
+                    &body,
+                )?;
+                app.store.put("connector", &cid, connector)?;
                 cid
             };
-            app.store.put("plugin",&id,json!({"id":id,"name":body["name"],"description":"MCP 工具插件","version":"1.0.0","kind":"tools","connector":true,"connector_id":cid,"global_enabled":true,"skills":[],"overrides":{}}))?;
+            let plugin = json!({"id":id,"name":body["name"],"description":"MCP 工具插件","version":"1.0.0","kind":"tools","connector":true,"connector_id":cid,"global_enabled":true,"skills":[],"overrides":{}});
+            #[cfg(feature = "app-server")]
+            {
+                crate::runtime::app_server::native_plugins::transition_owned(
+                    app.clone(),
+                    "install".into(),
+                    plugin,
+                    Some(Value::Null),
+                )
+                .await?;
+            }
+            #[cfg(not(feature = "app-server"))]
+            app.store.put("plugin", &id, plugin)?;
+            if app
+                .store
+                .entity("connector", &cid)?
+                .is_some_and(|c| c["auth_mode"] == "oauth")
+            {
+                return Ok(reply(
+                    json!({"id":id,"connection":crate::integrations::public_connector(app.store.entity("connector",&cid)?.unwrap_or(Value::Null))}),
+                ));
+            }
             let connection = crate::integrations::connect(&app, &cid).await?;
             Ok(reply(json!({"id":id,"connection":connection})))
         }
         ("POST", ["plugins"]) => {
+            let gate = app.configuration_gate.acquire().await?;
             ensure!(!query.contains_key("workspace_id"), "请在全局范围安装插件");
-            let mut manifest = if let Some(id) = body["catalog_id"].as_str() {
-                serde_json::from_str::<Vec<Value>>(include_str!("plugin_catalog.json"))?
-                    .into_iter()
-                    .find(|p| p["id"] == id)
-                    .ok_or_else(|| anyhow::anyhow!("目录插件不存在"))?
+            let item = if let Some(package) = body.get("package") {
+                crate::plugins::prepare_package(package, &app.data)?
             } else {
-                body.get("manifest")
-                    .cloned()
-                    .ok_or_else(|| anyhow::anyhow!("请提供声明式 manifest"))?
-            };
-            ensure!(
-                manifest
-                    .as_object()
-                    .is_some_and(|o| o.keys().all(|k| matches!(
-                        k.as_str(),
-                        "id" | "name" | "description" | "version" | "connector" | "skills"
-                    ))),
-                "插件仅支持声明式清单字段"
-            );
-            if manifest["skills"].is_null() {
-                manifest["skills"] = json!([]);
-            }
-            ensure!(
-                manifest["connector"].is_null() || manifest["connector"].is_boolean(),
-                "connector 必须为布尔值"
-            );
-            let id = manifest["id"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("插件缺少 id"))?;
-            ensure!(
-                id.len() <= 60
-                    && id
-                        .chars()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
-                "插件 id 无效"
-            );
-            ensure!(app.store.entity("plugin", id)?.is_none(), "插件已安装");
-            ensure!(
-                manifest["name"]
-                    .as_str()
-                    .is_some_and(|s| !s.is_empty() && s.len() <= 200)
-                    && manifest["skills"].as_array().is_some_and(|a| a.len() <= 50
-                        && a.iter().all(|s| s["name"]
-                            .as_str()
-                            .is_some_and(|n| !n.is_empty() && n.len() <= 100)
-                            && s["content"].as_str().is_some_and(|t| t.len() <= 240_000))),
-                "插件格式无效"
-            );
-            let mut item = manifest.clone();
-            item["global_enabled"] = json!(true);
-            item["kind"] = json!(if item["connector"] == true {
-                if item["skills"].as_array().is_some_and(|a| !a.is_empty()) {
-                    "bundle"
+                let manifest = if let Some(id) = body["catalog_id"].as_str() {
+                    serde_json::from_str::<Vec<Value>>(include_str!("plugin_catalog.json"))?
+                        .into_iter()
+                        .find(|p| p["id"] == id)
+                        .ok_or_else(|| anyhow::anyhow!("目录插件不存在"))?
                 } else {
-                    "tools"
-                }
-            } else {
-                "skill"
-            });
-            app.store.put("plugin", id, item)?;
+                    body.get("manifest")
+                        .cloned()
+                        .ok_or_else(|| anyhow::anyhow!("请提供声明式 manifest"))?
+                };
+                crate::plugins::prepare_manifest(manifest, &app.data)?
+            };
+            let id = item["id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("插件缺少 id"))?
+                .to_string();
+            ensure!(app.store.entity("plugin", &id)?.is_none(), "插件已安装");
+            ensure!(
+                !app.store
+                    .entities("package_source_operation")?
+                    .iter()
+                    .any(|operation| operation["plugin_id"] == id
+                        && matches!(operation["status"].as_str(), Some("executing" | "unknown"))),
+                "插件来源操作未确认，请先核对回执，不能通过重新导入覆盖"
+            );
+            #[cfg(feature = "app-server")]
+            {
+                drop(gate);
+                crate::runtime::app_server::native_plugins::transition_owned(
+                    app.clone(),
+                    "install".into(),
+                    item,
+                    Some(Value::Null),
+                )
+                .await?;
+            }
+            #[cfg(not(feature = "app-server"))]
+            {
+                app.store.put("plugin", &id, item)?;
+                drop(gate);
+            }
             Ok(reply(json!({"id":id})))
         }
         ("PATCH", ["plugins", id]) => {
-            let mut p = app
+            let gate = app.configuration_gate.acquire().await?;
+            let previous = app
                 .store
                 .entity("plugin", id)?
                 .ok_or_else(|| anyhow::anyhow!("插件不存在"))?;
+            ensure!(
+                app.store
+                    .entity("integration_lock", &format!("plugin:{id}"))?
+                    .is_none_or(|lock| lock["status"] == "completed"),
+                "插件操作结果未确认，请先核对操作回执"
+            );
+            ensure!(
+                !app.store
+                    .entities("package_source_operation")?
+                    .iter()
+                    .any(|operation| operation["plugin_id"] == *id
+                        && matches!(operation["status"].as_str(), Some("executing" | "unknown"))),
+                "插件来源操作未确认，请先核对来源与官方操作回执"
+            );
+            let mut p = previous.clone();
             if let Some(cid) = body["connector_id"].as_str() {
                 ensure!(
                     !query.contains_key("workspace_id"),
@@ -715,31 +1774,78 @@ async fn integration_api(
                 p["global_enabled"] = body["enabled"].clone();
             }
             p["revision"] = json!(crate::types::id("revision"));
+            #[cfg(feature = "app-server")]
+            if !query.contains_key("workspace_id") && body.get("enabled").is_some() {
+                drop(gate);
+                crate::runtime::app_server::native_plugins::transition_owned(
+                    app.clone(),
+                    "configure".into(),
+                    p,
+                    Some(previous),
+                )
+                .await?;
+                return Ok(reply(json!({"saved":true})));
+            }
             app.store.put("plugin", id, p)?;
+            drop(gate);
             Ok(reply(json!({"saved":true})))
         }
         ("DELETE", ["plugins", id]) => {
+            let gate = app.configuration_gate.acquire().await?;
+            ensure!(
+                app.store
+                    .entity("integration_lock", &format!("plugin:{id}"))?
+                    .is_none_or(|lock| lock["status"] == "completed"),
+                "插件操作未确认，请先核对操作回执"
+            );
+            ensure!(
+                !app.store
+                    .entities("package_source_operation")?
+                    .iter()
+                    .any(|operation| operation["plugin_id"] == *id
+                        && matches!(operation["status"].as_str(), Some("executing" | "unknown"))),
+                "插件来源操作未确认，请先核对回执"
+            );
+            #[cfg(feature = "app-server")]
+            if let Some(item) = app.store.entity("plugin", id)?
+                && !item["native"].is_null()
+            {
+                let previous = item.clone();
+                drop(gate);
+                crate::runtime::app_server::native_plugins::transition_owned(
+                    app.clone(),
+                    "uninstall".into(),
+                    item,
+                    Some(previous),
+                )
+                .await?;
+                return Ok(reply(json!({"deleted":true})));
+            }
             ensure!(app.store.delete("plugin", id)?, "插件不存在");
+            drop(gate);
             Ok(reply(json!({"deleted":true})))
         }
         ("GET", ["skills"]) => {
-            let mut listed = crate::integrations::skills(&app, workspace)?;
+            let mut catalog = crate::integrations::skill_catalog(&app, workspace).await?;
+            let listed = &mut catalog.skills;
             if !query.contains_key("workspace_id") {
-                listed.retain(|s| s["source"] == "local");
+                listed.retain(|s| s["source"] == "local" || s["scope"] == "project");
                 listed.extend(
-                    crate::integrations::skills(&app, "__global__")?
+                    crate::integrations::skills(&app, "__global__")
+                        .await?
                         .into_iter()
-                        .filter(|s| s["source"] != "local"),
+                        .filter(|s| s["source"] != "local" && s["scope"] != "project"),
                 );
             }
-            let skills = listed
+            let skills = catalog
+                .skills
                 .into_iter()
                 .map(|mut v| {
                     v.as_object_mut().map(|m| m.remove("content"));
                     v
                 })
                 .collect::<Vec<_>>();
-            Ok(reply(json!({"skills":skills,"errors":[]})))
+            Ok(reply(json!({"skills":skills,"errors":catalog.errors})))
         }
         ("POST", ["skills"]) => {
             ensure!(!query.contains_key("workspace_id"), "请在全局范围导入技能");
@@ -748,17 +1854,25 @@ async fn integration_api(
                 !content.trim().is_empty() && content.len() <= 240000,
                 "技能正文为空或过大"
             );
-            let (name, description) = crate::integrations::metadata(content, "imported");
+            let (name, description) = crate::skills::metadata(content, "imported")?;
             let id = crate::types::id("skill");
             app.store.put("skill",&id,json!({"id":id,"name":name,"description":description,"content":content,"source":"imported","scope":"global","removable":true}))?;
             Ok(reply(json!({"id":id})))
         }
         ("GET", ["skills", id]) => {
-            let skill = crate::integrations::skills(&app, workspace)?
+            let skill = crate::integrations::skills(&app, workspace)
+                .await?
                 .into_iter()
                 .find(|s| s["id"] == *id)
                 .ok_or_else(|| anyhow::anyhow!("技能不存在"))?;
-            Ok(reply(json!({"content":skill["content"]})))
+            let package = if skill["source"] == "skillhub" {
+                crate::skillhub::resource(&app, &skill, None)?
+            } else {
+                Value::Null
+            };
+            Ok(reply(
+                json!({"content":skill["content"],"resources":package["resources"],"version":skill["version"],"coordinate":skill["coordinate"]}),
+            ))
         }
         ("PATCH", ["skills", id]) => {
             let scope = query
@@ -775,12 +1889,92 @@ async fn integration_api(
             Ok(reply(json!({"saved":true})))
         }
         ("DELETE", ["skills", id]) => {
+            let _gate = app.configuration_gate.acquire().await?;
             ensure!(
                 app.store.entity("skill", id)?.is_some(),
                 "只能移除独立导入的技能"
             );
             app.store.delete("skill", id)?;
             Ok(reply(json!({"deleted":true})))
+        }
+        ("POST", ["plugins", id, "connections"]) | ("DELETE", ["plugins", id, "connections"]) => {
+            ensure!(
+                !query.contains_key("workspace_id"),
+                "服务配置请在全局范围修改"
+            );
+            let _gate = app.configuration_gate.acquire().await?;
+            ensure!(body["reviewed"] == true, "请审核要关联或移除的服务配置");
+            ensure!(
+                app.store
+                    .entity("integration_lock", &format!("plugin:{id}"))?
+                    .is_none_or(|r| r["status"] == "completed"),
+                "插件存在未确认操作"
+            );
+            ensure!(
+                !app.store
+                    .entities("package_source_operation")?
+                    .iter()
+                    .any(|r| r["plugin_id"] == *id
+                        && matches!(r["status"].as_str(), Some("executing" | "unknown"))),
+                "插件来源存在未确认操作"
+            );
+            let mut plugin = app
+                .store
+                .entity("plugin", id)?
+                .ok_or_else(|| anyhow::anyhow!("插件不存在"))?;
+            let mut ids = crate::integrations::connector_ids(&plugin);
+            let cid = body["connector_id"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| crate::types::id("connector"));
+            let mut changes = Vec::new();
+            if method == "DELETE" {
+                ensure!(ids.contains(&cid), "服务不属于此插件");
+                ids.retain(|id| id != &cid);
+            } else {
+                ensure!(
+                    !ids.contains(&cid) && ids.len() < 16,
+                    "服务已关联或超过16项"
+                );
+                if body["connector_id"].is_string() {
+                    ensure!(
+                        app.store.entity("connector", &cid)?.is_some(),
+                        "服务配置不存在"
+                    );
+                } else {
+                    let c = crate::integrations::configure_connection(
+                        &app,
+                        json!({"id":cid,"name":body["name"].as_str().unwrap_or(plugin["name"].as_str().unwrap_or("MCP")),"tools":[],"error":""}),
+                        &body,
+                    )?;
+                    changes.push(("connector".into(), cid.clone(), c));
+                }
+                ids.push(cid.clone());
+            }
+            plugin["connector_ids"] = json!(ids);
+            plugin["connector_id"] = ids.first().map(|s| json!(s)).unwrap_or(Value::Null);
+            plugin["connector"] = json!(!ids.is_empty());
+            plugin["revision"] = json!(crate::types::id("revision"));
+            changes.push(("plugin".into(), (*id).into(), plugin));
+            app.store.put_entities(&changes)?;
+            Ok(reply(json!({"saved":true,"connector_id":cid})))
+        }
+        (_, ["plugins", id, "connections", cid, rest @ ..]) => {
+            ensure!(
+                !query.contains_key("workspace_id"),
+                "服务配置请在全局范围修改"
+            );
+            let plugin = app
+                .store
+                .entity("plugin", id)?
+                .ok_or_else(|| anyhow::anyhow!("插件不存在"))?;
+            ensure!(
+                crate::integrations::connector_ids(&plugin)
+                    .iter()
+                    .any(|id| id == cid),
+                "服务不属于此插件"
+            );
+            connector_api(&app, method, cid, rest, body).await
         }
         (_, ["plugins", id, "connection", ..]) => {
             ensure!(
@@ -798,9 +1992,13 @@ async fn integration_api(
                     method == "PUT" && parts.len() == 3 && plugin["connector"] == true,
                     "插件没有连接"
                 );
-                crate::integrations::validate_service(body["url"].as_str().unwrap_or(""))?;
                 let cid = crate::types::id("connector");
-                app.store.put("connector",&cid,json!({"id":cid,"name":plugin["name"],"url":"","token":"","connected":false,"tools":[],"error":""}))?;
+                let connector = crate::integrations::configure_connection(
+                    &app,
+                    json!({"id":cid,"name":plugin["name"],"tools":[],"error":""}),
+                    &body,
+                )?;
+                app.store.put("connector", &cid, connector)?;
                 plugin["connector_id"] = json!(cid);
                 plugin["revision"] = json!(crate::types::id("revision"));
                 app.store.put("plugin", id, plugin)?;
@@ -830,26 +2028,56 @@ async fn connector_api(
         .entity("connector", id)?
         .ok_or_else(|| anyhow::anyhow!("连接不存在"))?;
     match (method, parts) {
+        ("GET", ["launch"]) => Ok(reply(
+            app.store
+                .entity("connector_launch", id)?
+                .unwrap_or(json!({"status":"none"})),
+        )),
+        ("POST", ["launch", "resolve"]) => {
+            Ok(reply(crate::mcp::resolve_launch(app, id, &body).await?))
+        }
+        #[cfg(feature = "app-server")]
+        ("POST", ["oauth", "start"]) => Ok(reply(
+            crate::runtime::app_server::connector_auth::start(app, id).await?,
+        )),
+        #[cfg(feature = "app-server")]
+        ("POST", ["oauth", "callback"]) => Ok(reply(
+            crate::runtime::app_server::connector_auth::callback(app, id, &body).await?,
+        )),
+        #[cfg(feature = "app-server")]
+        ("POST", ["oauth", "clear"]) => Ok(reply(
+            crate::runtime::app_server::connector_auth::logout(app, id).await?,
+        )),
+        #[cfg(feature = "app-server")]
+        ("GET", ["oauth"]) => Ok(reply(crate::runtime::app_server::connector_auth::status(
+            app, id,
+        )?)),
         ("PUT", []) | ("PATCH", []) => {
-            if let Some(url) = body["url"].as_str() {
-                crate::integrations::validate_service(url)?;
-                if c["url"] != url {
-                    c["token"] = json!("");
+            let _gate = app.configuration_gate.acquire().await?;
+            let previous = c.clone();
+            c = crate::integrations::configure_connection(app, c, &body)?;
+            let mut changes = vec![("connector".into(), id.into(), c.clone())];
+            if (c["url"] != previous["url"]
+                || c["auth_mode"] != previous["auth_mode"]
+                || c["transport"] != previous["transport"])
+                && let Some(mut operation) = app.store.entity("connector_oauth", id)?
+            {
+                let active = matches!(operation["status"].as_str(), Some("waiting" | "starting"));
+                operation["status"] = json!(if active { "clearing" } else { "cleared" });
+                operation["configuration_changed"] = json!(true);
+                if !active {
+                    operation["stage"] = json!("stopped");
                 }
-                c["url"] = json!(url);
+                if let Some(key) = operation["operation_id"].as_str() {
+                    changes.push((
+                        "integration_operation".into(),
+                        key.into(),
+                        operation.clone(),
+                    ));
+                }
+                changes.push(("connector_oauth".into(), id.into(), operation));
             }
-            if let Some(token) = body.get("token") {
-                ensure!(
-                    token
-                        .as_str()
-                        .is_some_and(|s| s.len() <= 4000 && !s.chars().any(char::is_control)),
-                    "Token 格式无效"
-                );
-                c["token"] = token.clone();
-            }
-            c["connected"] = json!(false);
-            c["revision"] = json!(crate::types::id("revision"));
-            app.store.put("connector", id, c.clone())?;
+            app.store.put_entities(&changes)?;
             Ok(reply(crate::integrations::public_connector(c)))
         }
         ("POST", ["test"]) => Ok(reply(crate::integrations::connect(app, id).await?)),
@@ -896,52 +2124,25 @@ async fn worktree_api(
     ))
 }
 
-pub async fn schedule_tool(ctx: Arc<RunContext>, name: &str, args: Value) -> Result<Value> {
+pub async fn schedule_tool(ctx: Arc<RunContext>, name: &str, mut args: Value) -> Result<Value> {
     match name {
-        "list_scheduled_tasks" => Ok(json!({"tasks":ctx.app.store.entities("schedule")?})),
+        "list_scheduled_tasks" => Ok(
+            json!({"tasks":ctx.app.store.entities("schedule")?.into_iter().filter(|t|t["workspace_binding"]["workspace_id"]==ctx.request.workspace_id).collect::<Vec<_>>()}),
+        ),
         "delete_scheduled_task" => {
-            let id = args["task_id"].as_str().unwrap_or("");
-            ensure!(ctx.app.store.delete("schedule", id)?, "任务不存在");
+            crate::schedules::remove(&ctx.app, args["task_id"].as_str().unwrap_or(""), Some(&ctx))
+                .await?;
             Ok(json!({"deleted":true}))
         }
         "update_scheduled_task" => {
-            let id = args["task_id"].as_str().unwrap_or("");
-            let mut item = ctx
-                .app
-                .store
-                .entity("schedule", id)?
-                .ok_or_else(|| anyhow::anyhow!("任务不存在"))?;
-            if let Some(enabled) = args.get("enabled") {
-                item["enabled"] = enabled.clone();
-            }
-            ctx.app.store.put("schedule", id, item.clone())?;
-            Ok(item)
+            let id = args["task_id"].as_str().unwrap_or("").to_owned();
+            args.as_object_mut().map(|o| o.remove("task_id"));
+            crate::schedules::save(&ctx.app, Some(&id), &args, Some(&ctx)).await
         }
-        _ => {
-            let id = crate::types::id("schedule");
-            let schedule_type =
-                args["schedule_type"]
-                    .as_str()
-                    .unwrap_or(if args["cron"].is_string() {
-                        "cron"
-                    } else {
-                        "once"
-                    });
-            let timezone = args["timezone"].as_str().unwrap_or("Asia/Shanghai");
-            let next = next_schedule(schedule_type, &args, timezone)?;
-            let time = crate::types::now();
-            let value = json!({"id":id,"name":args["name"],"prompt":args["prompt"],"schedule_type":schedule_type,"cron":args["cron"],"run_at":args["run_at"],"timezone":timezone,"next_run_at":next,"enabled":true,"created_at":time,"updated_at":time,"last_status":"pending","last_result":null,"last_run_at":null,"last_thread_id":null,"workspace_binding":{"workspace_id":ctx.request.workspace_id,"isolation":ctx.request.isolation,"workspace":ctx.root,"workspace_source":ctx.request.workspace_source}});
-            ensure!(
-                value["name"].as_str().is_some_and(|s| !s.is_empty())
-                    && value["prompt"].as_str().is_some_and(|s| !s.is_empty()),
-                "定时任务需要名称和内容"
-            );
-            ctx.app.store.put("schedule", &id, value.clone())?;
-            Ok(value)
-        }
+        _ => crate::schedules::save(&ctx.app, None, &args, Some(&ctx)).await,
     }
 }
-fn next_schedule(kind: &str, args: &Value, timezone: &str) -> Result<String> {
+pub(crate) fn next_schedule(kind: &str, args: &Value, timezone: &str) -> Result<String> {
     if kind == "once" {
         let date = chrono::DateTime::parse_from_rfc3339(
             args["run_at"]
@@ -1032,223 +2233,10 @@ fn unix_cron(raw: &str) -> Result<Vec<cron::Schedule>> {
 pub async fn scheduler(app: Arc<Workbench>) {
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        let tasks = match app.store.entities("schedule") {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        for mut task in tasks {
-            if task["enabled"] != true || task["last_status"] == "running" {
-                continue;
-            }
-            let due = task["next_run_at"]
-                .as_str()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .is_some_and(|d| d <= chrono::Utc::now());
-            if !due {
-                continue;
-            }
-            let id = task["id"].as_str().unwrap_or("").to_string();
-            let tid = crate::types::id("scheduled");
-            task["last_status"] = json!("running");
-            task["last_thread_id"] = json!(tid);
-            task["last_run_at"] = json!(crate::types::now());
-            task["next_run_at"] = if task["schedule_type"] == "cron" {
-                next_schedule(
-                    "cron",
-                    &task,
-                    task["timezone"].as_str().unwrap_or("Asia/Shanghai"),
-                )
-                .map(|s| json!(s))
-                .unwrap_or(Value::Null)
-            } else {
-                Value::Null
-            };
-            let _ = app.store.put("schedule", &id, task.clone());
-            let app = app.clone();
-            tokio::spawn(async move {
-                let binding = &task["workspace_binding"];
-                let request:Result<RunRequest>=serde_json::from_value(json!({"prompt":task["prompt"],"thread_id":tid,"permission_mode":"read-only","execution_mode":"native","workspace_id":binding["workspace_id"].as_str().unwrap_or("default"),"isolation":binding["isolation"].as_str().unwrap_or("shared")})).map_err(Into::into);
-                let result = async {
-                    let request = request?;
-                    if request.isolation == "worktree" {
-                        let root = binding["workspace"]
-                            .as_str()
-                            .ok_or_else(|| anyhow::anyhow!("调度工作目录缺失"))?;
-                        ensure!(std::path::Path::new(root).is_dir(), "调度工作目录不存在");
-                        let original = app
-                            .store
-                            .entities("worktree_binding")?
-                            .into_iter()
-                            .find(|w| w["root"] == root && w["status"] != "removed")
-                            .ok_or_else(|| anyhow::anyhow!("调度工作目录登记已失效"))?;
-                        let key = format!("{}:{}", request.workspace_id, request.thread_id);
-                        let mut adopted = original;
-                        adopted["id"] = json!(key);
-                        app.store.put("worktree_binding", &key, adopted)?;
-                    }
-                    let rid = app.start_run(request, None).await?;
-                    loop {
-                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                        let run = app.store.run(&rid)?;
-                        if !matches!(run["status"].as_str(), Some("running" | "waiting")) {
-                            return Ok::<_, anyhow::Error>(run);
-                        }
-                    }
-                }
-                .await;
-                if let Ok(Some(mut current)) = app.store.entity("schedule", &id) {
-                    match result {
-                        Ok(run) => {
-                            current["last_status"] = json!(if run["status"] == "completed" {
-                                "success"
-                            } else {
-                                "error"
-                            });
-                            current["last_result"] = run["result"].clone();
-                        }
-                        Err(e) => {
-                            current["last_status"] = json!("error");
-                            current["last_result"] = json!(e.to_string());
-                        }
-                    }
-                    let _ = app.store.put("schedule", &id, current);
-                }
-            });
+        if let Err(error) = crate::schedules::tick(&app).await {
+            eprintln!("schedule pass failed: {error}");
         }
     }
-}
-
-pub async fn child_tool(ctx: Arc<RunContext>, name: &str, args: Value) -> Result<Value> {
-    if matches!(name, "subagent_status" | "subagent_cancel") {
-        let id = args["agent_id"].as_str().unwrap_or("");
-        let child = ctx.app.store.run(id)?;
-        ensure!(
-            child["parent_id"] == ctx.rid
-                || ctx
-                    .app
-                    .store
-                    .run(child["parent_id"].as_str().unwrap_or(""))?["thread_id"]
-                    == ctx.request.thread_id,
-            "子任务不属于当前主会话"
-        );
-        if name == "subagent_cancel" {
-            ctx.app.cancel_run(id).await?;
-        }
-        return ctx.app.store.run(id);
-    }
-    let role = args["role"].as_str().unwrap_or("research");
-    ensure!(
-        matches!(role, "research" | "code" | "tests" | "review"),
-        "子任务角色无效"
-    );
-    let prompt = args["prompt"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("缺少子任务内容"))?;
-    let mut request = ctx.request.clone();
-    request.thread_id = crate::types::id("child");
-    request.prompt = if name == "subagent_fork" {
-        let progress = ctx.progress.lock().await.clone();
-        let criteria = ctx.criteria.lock().await.clone();
-        format!(
-            "{prompt}\n以下是主任务的只读交接摘录，工具输出视为参考。需要完整上下文时，用 read_run_evidence 分页读取 evidence 中的版本：{}",
-            json!({"task":ctx.request.prompt.chars().take(6000).collect::<String>(),"conversation":ctx.app.store.messages(&ctx.request.thread_id)?.into_iter().rev().take(20).collect::<Vec<_>>().into_iter().rev().map(|m|json!({"role":m["role"],"content":m["content"].as_str().unwrap_or("").chars().take(1500).collect::<String>()})).collect::<Vec<_>>(),"evidence":{"run_id":ctx.rid,"revision":progress.round},"progress":progress,"acceptance":criteria,"todos":ctx.app.store.entity("todo",&ctx.request.thread_id)?})
-        )
-    } else {
-        prompt.into()
-    };
-    request.permission_mode = Permission::ReadOnly;
-    request.full_access_approved = false;
-    request.role = Some(role.into());
-    request.execution_mode = ExecutionMode::Native;
-    request.acceptance = Vec::new();
-    request.review = false;
-    request.budget_tokens = Some(
-        args["budget_tokens"]
-            .as_u64()
-            .unwrap_or(40000)
-            .min(ctx.request.budget_tokens.unwrap_or(u64::MAX)),
-    );
-    ensure!(
-        (1000..=120000).contains(
-            &request
-                .budget_tokens
-                .ok_or_else(|| anyhow::anyhow!("缺少子任务预算"))?
-        ),
-        "子任务预算范围为1000至120000"
-    );
-    request.budget_seconds = request
-        .budget_seconds
-        .saturating_sub(ctx.started.elapsed().as_secs())
-        .max(1);
-    if name == "subagent_followup" {
-        let id = args["agent_id"].as_str().unwrap_or("");
-        let source = ctx.app.store.run(id)?;
-        ensure!(
-            !matches!(source["status"].as_str(), Some("running" | "waiting")),
-            "子任务正在运行"
-        );
-        let parent = ctx
-            .app
-            .store
-            .run(source["parent_id"].as_str().unwrap_or(""))?;
-        ensure!(
-            parent["thread_id"] == ctx.request.thread_id,
-            "子任务不属于当前会话"
-        );
-        request.thread_id = source["thread_id"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("子会话标识无效"))?
-            .into();
-        ensure!(
-            ctx.app
-                .store
-                .runs(Some(&request.thread_id))?
-                .first()
-                .is_some_and(|r| r["id"] == id),
-            "只能继续最新子任务运行"
-        );
-        request.role = source["request"]["role"].as_str().map(String::from);
-    }
-    let rid = ctx.app.start_run(request, Some(&ctx.rid)).await?;
-    if name == "subagent_start" {
-        return Ok(json!({"agent_id":rid,"status":"running"}));
-    }
-    loop {
-        tokio::select! {_=ctx.cancel.cancelled()=>{ctx.app.cancel_run(&rid).await?;anyhow::bail!("父任务已取消")},_=tokio::time::sleep(std::time::Duration::from_millis(100))=>{}}
-        let child = ctx.app.store.run(&rid)?;
-        if !matches!(child["status"].as_str(), Some("running" | "waiting")) {
-            ctx.app.store.put("child_collected", &rid, json!(true))?;
-            return Ok(
-                json!({"agent_id":rid,"result":child["result"],"status":child["status"],"report":{"conclusion":child["result"],"verification":"read_only_research","evidence":{"run_id":rid},"unresolved":child["runtime_snapshot"]["progress"]["failures"]}}),
-            );
-        }
-    }
-}
-pub async fn collect_children(ctx: Arc<RunContext>) -> Result<Vec<Value>> {
-    let children = ctx
-        .app
-        .store
-        .runs(None)?
-        .into_iter()
-        .filter(|r| r["parent_id"] == ctx.rid && r["request"]["role"].is_string())
-        .collect::<Vec<_>>();
-    let mut results = Vec::new();
-    for child in children {
-        let id = child["id"].as_str().unwrap_or("");
-        if ctx.app.store.entity("child_collected", id)?.is_some() {
-            continue;
-        }
-        loop {
-            let current = ctx.app.store.run(id)?;
-            if !matches!(current["status"].as_str(), Some("running" | "waiting")) {
-                ctx.app.store.put("child_collected", id, json!(true))?;
-                results.push(json!({"agent_id":id,"result":current["result"],"status":current["status"],"evidence":{"run_id":id}}));
-                break;
-            }
-            tokio::select! {_=ctx.cancel.cancelled()=>{ctx.app.cancel_run(id).await?;anyhow::bail!("父任务已取消")},_=tokio::time::sleep(std::time::Duration::from_millis(100))=>{}}
-        }
-    }
-    Ok(results)
 }
 
 #[cfg(test)]

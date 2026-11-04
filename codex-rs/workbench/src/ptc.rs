@@ -5,6 +5,28 @@ use rustpython_parser::{Parse, ast};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
 
+pub(crate) const MAX_CODE_CHARS: usize = 8000;
+const MAX_STATEMENTS: usize = 40;
+const MAX_AST_NODES: usize = 240;
+const MAX_TOOL_CALLS: usize = 12;
+const BASE_RESULT_BYTES: usize = 40_000;
+const MAX_RESULT_BYTES: usize = 4_000_000;
+
+pub(crate) fn tool_description() -> String {
+    format!(
+        "执行受限 PTC 程序，不是通用 Python。代码最多 {MAX_CODE_CHARS} 个 Unicode 字符（含空白、注释和字符串），顶层最多 {MAX_STATEMENTS} 条语句、AST 最多 {MAX_AST_NODES} 个计数节点、串行与并发合计最多 {MAX_TOOL_CALLS} 次底层调用。支持赋值、if、下标、切片、有限运算及 call_tool、tool_call、parallel、len、sorted、sum、min、max，必须设置 result。call_tool('工具名', {{参数对象}}) 恰好两个位置参数，例如 result = call_tool('read_file', {{'path':'report.md'}})；tool_call 同签名，仅构造供 parallel 使用的描述。parallel([tool_call(...)]) 仅支持只读并发工具；禁止嵌套 run_code。禁止 import、循环、函数定义、属性/方法调用、关键字参数和任意 Python 函数（包括 open）。文件读写须通过目录中的 read_file/apply_patch 等工具。长文分成多次受控编辑，每次修改前读取当前文件，禁止为规避限制改用 open。字符串拼接/重复最多40000字节，列表拼接/重复最多40000项；result JSON 基础预算 {BASE_RESULT_BYTES} 字节，叠加本次实际工具返回字节，整体最多 {MAX_RESULT_BYTES} 字节。底层工具参数见开发指令中的目录。"
+    )
+}
+
+pub(crate) fn validate_code_length(code: &str) -> Result<()> {
+    let length = code.chars().count();
+    ensure!(
+        length <= MAX_CODE_CHARS,
+        "PTC 代码超过 {MAX_CODE_CHARS} 个 Unicode 字符限制：实际 {length} 个（含空白、注释和字符串）。请缩短程序或将长文分成多次受控编辑，每次修改前读取当前文件；不能用 open 或嵌套 run_code 绕过限制。"
+    );
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 enum PValue {
     Json(Value),
@@ -41,21 +63,30 @@ struct Interpreter {
     parent: String,
     env: HashMap<String, PValue>,
     calls: usize,
+    result_budget: usize,
 }
 pub async fn run(ctx: Arc<RunContext>, code: &str, parent: &str) -> Result<Value> {
-    ensure!(code.chars().count() <= 8000, "代码超过8000字符限制");
+    validate_code_length(code)?;
     let suite = ast::Suite::parse(code, "<ptc>")?;
-    ensure!(suite.len() <= 40, "语句超过40条限制");
+    ensure!(
+        suite.len() <= MAX_STATEMENTS,
+        "PTC 顶层语句超过 {MAX_STATEMENTS} 条限制：实际 {} 条。请拆分程序。",
+        suite.len()
+    );
     let mut count = 0;
     for statement in &suite {
         validate_stmt(statement, &mut count)?;
     }
-    ensure!(count <= 240, "AST 超过240节点限制");
+    ensure!(
+        count <= MAX_AST_NODES,
+        "PTC AST 超过 {MAX_AST_NODES} 个计数节点限制。请简化表达式或拆分程序。"
+    );
     let mut interpreter = Interpreter {
         ctx,
         parent: parent.into(),
         env: HashMap::new(),
         calls: 0,
+        result_budget: BASE_RESULT_BYTES,
     };
     for statement in &suite {
         interpreter.statement(statement).await?;
@@ -66,8 +97,8 @@ pub async fn run(ctx: Arc<RunContext>, code: &str, parent: &str) -> Result<Value
         .ok_or_else(|| anyhow::anyhow!("必须设置 result"))?
         .json()?;
     ensure!(
-        result.to_string().len() <= 40_000,
-        "result 超过40000字符限制"
+        result.to_string().len() <= interpreter.result_budget,
+        "result 超过返回字节预算（自造数据 40000 字节，工具结果计入独立额度）"
     );
     Ok(result)
 }
@@ -94,7 +125,10 @@ fn validate_stmt(stmt: &ast::Stmt, count: &mut usize) -> Result<()> {
 }
 fn validate_expr(expr: &ast::Expr, count: &mut usize) -> Result<()> {
     *count += 1;
-    ensure!(*count <= 240, "AST 超过240节点限制");
+    ensure!(
+        *count <= MAX_AST_NODES,
+        "PTC AST 超过 {MAX_AST_NODES} 个计数节点限制。请简化表达式或拆分程序。"
+    );
     match expr {
         ast::Expr::Constant(_) | ast::Expr::Name(_) => Ok(()),
         ast::Expr::List(a) => {
@@ -156,11 +190,41 @@ fn validate_expr(expr: &ast::Expr, count: &mut usize) -> Result<()> {
             validate_expr(&a.orelse, count)
         }
         ast::Expr::Call(a) => {
+            let name = match &*a.func {
+                ast::Expr::Name(n) => n.id.as_str(),
+                ast::Expr::Attribute(attribute) => bail!(
+                    "PTC 不支持方法调用 .{}(...)。文件读写请使用 call_tool('read_file', {{'path':'report.md'}}) 或 call_tool('apply_patch', {{'path':'report.md','old_text':'原文','new_text':'新文'}})，不能使用 open(...).read()。",
+                    attribute.attr
+                ),
+                _ => bail!(
+                    "PTC 只允许按名称调用内置函数；不支持动态函数表达式。正确示例：result = call_tool('read_file', {{'path':'report.md'}})。"
+                ),
+            };
             ensure!(
-                matches!(&*a.func, ast::Expr::Name(n) if matches!(n.id.as_str(), "call_tool"|"tool_call"|"parallel"|"len"|"sorted"|"sum"|"min"|"max"))
-                    && a.keywords.is_empty(),
-                "SDK只接受普通函数和位置参数"
+                matches!(
+                    name,
+                    "call_tool"
+                        | "tool_call"
+                        | "parallel"
+                        | "len"
+                        | "sorted"
+                        | "sum"
+                        | "min"
+                        | "max"
+                ),
+                "PTC 不支持函数 {name}(...)；仅允许 call_tool、tool_call、parallel、len、sorted、sum、min、max。文件读写请使用 call_tool('read_file', {{'path':'report.md'}}) / call_tool('apply_patch', {{参数对象}})，不能直接调用 open。"
             );
+            ensure!(
+                a.keywords.is_empty(),
+                "PTC 的 {name} 不接受关键字参数或 **kwargs 展开。工具参数须放在第二个位置参数的对象中：result = call_tool('read_file', {{'path':'report.md'}})。"
+            );
+            if matches!(name, "call_tool" | "tool_call") {
+                ensure!(
+                    a.args.len() == 2,
+                    "PTC 的 {name} 需要恰好两个位置参数：{name}('工具名', {{参数对象}})，实际收到 {} 个。正确示例：result = call_tool('read_file', {{'path':'report.md'}})；不能把 path、old_text、new_text 拆成多个位置参数。",
+                    a.args.len()
+                );
+            }
             for e in &a.args {
                 validate_expr(e, count)?;
             }
@@ -541,30 +605,39 @@ impl Interpreter {
                 }
                 match name.id.as_str() {
                     "tool_call" | "call_tool" => {
-                        ensure!(args.len() == 2, "工具调用需要两个参数");
                         let tool = args[0]
                             .clone()
                             .json()?
                             .as_str()
-                            .ok_or_else(|| anyhow::anyhow!("工具名称必须为字符串"))?
+                            .ok_or_else(|| anyhow::anyhow!("PTC 的 {} 第一个参数必须是工具名称字符串，例如 call_tool('read_file', {{'path':'report.md'}})。", name.id))?
                             .to_string();
                         let parameters = args[1].clone().json()?;
-                        ensure!(parameters.is_object(), "工具参数必须为对象");
+                        ensure!(
+                            parameters.is_object(),
+                            "PTC 的 {} 第二个参数必须是参数对象，例如 call_tool('read_file', {{'path':'report.md'}})；无参数工具也必须传 {{}}。",
+                            name.id
+                        );
                         if name.id.as_str() == "tool_call" {
                             Ok(PValue::Call(tool, parameters))
                         } else {
                             self.calls += 1;
-                            ensure!(self.calls <= 12, "底层调用超过12次");
-                            Ok(PValue::Json(
-                                tools::dispatch(
-                                    self.ctx.clone(),
-                                    &tool,
-                                    parameters,
-                                    &crate::types::id("ptc-call"),
-                                    Some(&self.parent),
-                                )
-                                .await?,
-                            ))
+                            ensure!(
+                                self.calls <= MAX_TOOL_CALLS,
+                                "PTC 底层调用超过 {MAX_TOOL_CALLS} 次限制（串行与并发合计）。请拆分程序，勿重复执行已成功的操作。"
+                            );
+                            let output = tools::dispatch(
+                                self.ctx.clone(),
+                                &tool,
+                                parameters,
+                                &crate::types::id("ptc-call"),
+                                Some(&self.parent),
+                            )
+                            .await?;
+                            self.result_budget = self
+                                .result_budget
+                                .saturating_add(output.to_string().len())
+                                .min(MAX_RESULT_BYTES);
+                            Ok(PValue::Json(output))
                         }
                     }
                     "parallel" => {
@@ -584,7 +657,10 @@ impl Interpreter {
                             calls.push((name, args));
                         }
                         self.calls += calls.len();
-                        ensure!(self.calls <= 12, "底层调用超过12次");
+                        ensure!(
+                            self.calls <= MAX_TOOL_CALLS,
+                            "PTC 底层调用超过 {MAX_TOOL_CALLS} 次限制（串行与并发合计）。请拆分程序，勿重复执行已成功的操作。"
+                        );
                         let ctx = self.ctx.clone();
                         let parent = self.parent.clone();
                         let outputs =
@@ -603,6 +679,12 @@ impl Interpreter {
                                 }
                             }))
                             .await?;
+                        for output in &outputs {
+                            self.result_budget = self
+                                .result_budget
+                                .saturating_add(output.to_string().len())
+                                .min(MAX_RESULT_BYTES);
+                        }
                         Ok(PValue::Json(json!(outputs)))
                     }
                     "len" => {

@@ -71,18 +71,21 @@ pub(crate) async fn run_mcp_tool(
                 .extend(metadata.clone());
         }
         executor
-            .execute(HookMcpCall {
-                server: server.to_string(),
-                tool: tool.to_string(),
-                environment_id,
-                metadata: call_metadata,
-                input,
-                timeout: if handler.plugin_trust.is_some() {
-                    duration.saturating_sub(timeout_started.elapsed())
-                } else {
-                    Duration::from_secs(handler.timeout_sec)
+            .execute_event(
+                HookMcpCall {
+                    server: server.to_string(),
+                    tool: tool.to_string(),
+                    environment_id,
+                    metadata: call_metadata,
+                    input,
+                    timeout: if handler.plugin_trust.is_some() {
+                        duration.saturating_sub(timeout_started.elapsed())
+                    } else {
+                        Duration::from_secs(handler.timeout_sec)
+                    },
                 },
-            })
+                hook_event,
+            )
             .await
     }
     .await;

@@ -2,8 +2,8 @@ import { WorktreeManager } from './WorktreeManager'
 import { useEffect, useState } from 'react'
 import type { RunOptions } from '../types'
 
-type Settings = { workspaces: { id: string; path: string }[]; profiles: Record<string, Record<string, unknown>>; models: { roles: Record<string, { model: string }> } }
-const roles: Record<string, string> = {main: '主任务', summary: '摘要', research: '研究', code: '代码', tests: '测试', review: '审查'}
+type Settings = { workspaces: { id: string; path: string }[]; profiles: Record<string, Record<string, unknown>>; models: { catalog?:{model:string}[]; roles: Record<string, { model: string }> } }
+const roles: Record<string, string> = {main: '主任务', review: '审查'}
 const kinds: Record<string, string> = {file_exists: '文件存在', file_contains: '文件包含', file_equals: '文件完全一致', check_passed: '检查通过', manual: '人工验收'}
 async function request(url: string, init?: RequestInit) {
   const response = await fetch(url, init)
@@ -11,7 +11,7 @@ async function request(url: string, init?: RequestInit) {
   if (!response.ok) throw new Error(data.detail ?? '操作失败')
   return data
 }
-export function RuntimeOptions({value, onChange, running, bound}: {value: RunOptions; onChange: (value: RunOptions) => void; running: boolean; bound: boolean}) {
+export function RuntimeOptions({value, onChange, running, bound,projectless,embedded=false}: {value: RunOptions; onChange: (value: RunOptions) => void; running: boolean; bound: boolean;projectless?:boolean;embedded?:boolean}) {
   const [settings, setSettings] = useState<Settings | null>(null)
   const [profiles, setProfiles] = useState<Record<string, Record<string, unknown>>>({})
   const [memories, setMemories] = useState<{id: string; content: string; expires_at: string}[]>([])
@@ -20,18 +20,19 @@ export function RuntimeOptions({value, onChange, running, bound}: {value: RunOpt
   const [status, setStatus] = useState('')
   const [busy, setBusy] = useState(false)
   const refreshMemory = async () => setMemories((await request(`/api/runtime/memories?workspace_id=${encodeURIComponent(value.workspace_id)}`)).memories)
-  useEffect(() => { request('/api/runtime/options').then(data => {setSettings(data); setProfiles(data.profiles)}).catch(error => setStatus(String(error))) }, [])
+  useEffect(() => { request('/api/runtime/options').then(data => {setSettings(data); setProfiles(Object.fromEntries(Object.entries(data.profiles ?? {}).filter(([role]) => role in roles)) as Record<string, Record<string, unknown>>)}).catch(error => setStatus(String(error))) }, [])
   useEffect(() => { void refreshMemory().catch(error => setStatus(String(error))) }, [value.workspace_id])
   const act = async (fn: () => Promise<void>) => {setBusy(true); setStatus(''); try {await fn(); setStatus('已保存')} catch (error) {setStatus(String(error))} finally {setBusy(false)}}
-  return <details className="runtime-options"><summary>任务设置{value.review ? ' · 启用审查' : ''}</summary>
+  return <details open={embedded || undefined} className="runtime-options"><summary>任务设置{value.review ? ' · 启用审查' : ''}</summary>
     <fieldset disabled={running || busy}>
+      {settings?.models.catalog?.length?<label>本次任务模型<select aria-label="本次任务模型" value={value.model||''} onChange={e=>onChange({...value,model:e.target.value||null})}><option value="">默认模型／角色配置</option>{settings.models.catalog.map(model=><option value={model.model} key={model.model}>{model.model}</option>)}</select></label>:null}
       <label>工作区 <select disabled={bound} value={value.workspace_id} onChange={e => onChange({...value, workspace_id: e.target.value})}>{settings?.workspaces.map(item => <option key={item.id} value={item.id}>{item.id} · {item.path}</option>)}</select></label>
-      <label>执行位置 <select disabled={bound} value={value.isolation} onChange={e => onChange({...value, isolation: e.target.value as RunOptions['isolation']})}><option value="shared">当前项目</option><option value="worktree">独立 Git 工作目录</option></select></label>
+      <label>执行位置 <select disabled={bound||projectless} value={value.isolation} onChange={e => onChange({...value, isolation: e.target.value as RunOptions['isolation']})}><option value="shared">{projectless?'聊天私有目录':'当前项目'}</option>{!projectless?<option value="worktree">独立 Git 工作目录</option>:null}</select></label>
       <small>{bound ? '此对话已绑定工作区；切换项目请新建任务。' : '独立目录从已提交版本开始，完成后保留供检查。'}</small>
       <label><input type="checkbox" checked={value.review} onChange={e => onChange({...value, review: e.target.checked})} />完成前审查（会增加模型用量）</label>
       <label>任务累计 token 预算<select aria-label="任务累计 token 预算" value={value.budget_tokens == null ? 'unlimited' : 'limited'} onChange={e => onChange({...value, budget_tokens: e.target.value === 'unlimited' ? null : 120000})}><option value="unlimited">不限额</option><option value="limited">自定义上限</option></select></label>
       {value.budget_tokens != null ? <label>累计 token 上限<input type="number" min={1000} step={1000} value={value.budget_tokens} onChange={e => onChange({...value, budget_tokens: Math.max(1000, Math.floor(Number(e.target.value)) || 1000)})} /></label> : null}
-      <small>累计所有模型请求的输入和输出，包含摘要、重试与缓存输入；压缩不会清零用量。设置应用于下一次发送或恢复运行，时间、轮数和停滞保护仍生效。</small>
+      <small>累计本次运行所有模型请求的输入和输出，包含子智能体、摘要、重试与缓存输入；压缩不会清零用量。设置应用于下一次发送或恢复运行。不限制总轮数，可随时停止；模型上下文窗口和服务限流仍生效。</small>
       <strong>验收项</strong>
       {value.acceptance.map((item, index) => {
         const update = (patch: Partial<typeof item>) => onChange({...value, acceptance: value.acceptance.map((old, i) => i === index ? {...old, ...patch} : old)})
@@ -45,7 +46,7 @@ export function RuntimeOptions({value, onChange, running, bound}: {value: RunOpt
         </div>
       })}
       <button disabled={value.acceptance.length >= 30} onClick={() => onChange({...value, acceptance: [...value.acceptance, {description: '确认文件存在', kind: 'file_exists', path: '', expected: '', target: 'all'}]})}>添加验收项</button>
-      <details><summary>角色模型</summary><small>沿用当前服务商及密钥；留空使用默认模型。保存后仅影响新运行。</small>
+      <details><summary>角色模型</summary><small>沿用当前服务商及密钥；留空使用默认模型。保存后仅影响新运行。模型设置中可显式开启子智能体的目录内选择。</small>
         {Object.entries(roles).map(([role, label]) => <label key={role}>{label}<input aria-label={`${label}模型`} placeholder={settings?.models.roles[role]?.model} value={String(profiles[role]?.model ?? '')} onChange={e => {const next = {...profiles, [role]: {...profiles[role]}}; if (e.target.value.trim()) next[role].model = e.target.value; else delete next[role].model; setProfiles(next)}} /></label>)}
         <button onClick={() => void act(async () => {await request('/api/runtime/profiles', {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(profiles)})})}>保存角色模型</button>
       </details>
