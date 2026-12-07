@@ -1,5 +1,6 @@
 import {useEffect,useRef,useState} from 'react'
 import {devApi,devBody,type DevScope} from '../lib/developer'
+import {subscribeSharedGlobalEvents} from '../lib/global-events'
 import {uploadAttachments} from '../lib/attachments'
 import {AttachmentList} from './Attachments'
 import {MEDIA_CHANGED,mediaConfiguration,type MediaConfiguration} from './MediaSettings'
@@ -31,9 +32,11 @@ export function MediaPanel({projectId,threadId,disabled,onTranscript,onReference
   if(!open||!visible)return
   let live=true
   const refresh=()=>{void Promise.all([mediaConfiguration(),devApi(scope,'media')]).then(([config,view])=>{if(live){setConfig(config);setRoot(view.root);setFingerprint(view.project_fingerprint);setReceipts(view.operations)}}).catch(error=>{if(live)setError(String(error))})}
+  const refreshReceipts=()=>{if(document.visibilityState==='hidden')return;void devApi(scope,'media').then(view=>{if(live)setReceipts(view.operations)}).catch(()=>{})}
   refresh();window.addEventListener(MEDIA_CHANGED,refresh)
-  const poll=window.setInterval(()=>{void devApi(scope,'media').then(view=>{if(live)setReceipts(view.operations)}).catch(()=>{})},1500)
-  return()=>{live=false;clearInterval(poll);window.removeEventListener(MEDIA_CHANGED,refresh)}
+  const unsubscribe=subscribeSharedGlobalEvents({onEvent(event){if(event.kind==='runs_changed'||event.kind==='attention_changed'||event.kind==='resync_required')refreshReceipts()}})
+  const poll=window.setInterval(refreshReceipts,5000)
+  return()=>{live=false;clearInterval(poll);unsubscribe();window.removeEventListener(MEDIA_CHANGED,refresh)}
  },[open,visible,projectId,threadId])
  async function loadAudio(file:File){
   const epoch=operationEpoch.current

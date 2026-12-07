@@ -1,0 +1,17 @@
+[package]
+name = "codex-workbench-sandbox"
+version = "0.6.16"
+edition.workspace = true
+license.workspace = true
+
+[features]
+bundled-js-host = []
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

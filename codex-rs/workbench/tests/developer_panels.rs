@@ -163,6 +163,820 @@ async fn init_git(root: &Path) -> Result<()> {
 }
 
 #[tokio::test]
+async fn changes_surface_generated_attributes_are_exact_batched_and_hide_protected_paths()
+-> Result<()> {
+    let (_temp, app) = fixture()?;
+    let root = &app.default_workspace;
+    init_git(root).await?;
+    let attributes = "set.txt linguist-generated\ntrue.txt linguist-generated=true\nunset.txt -linguist-generated\nfalse.txt linguist-generated=false\nupper.txt linguist-generated=TRUE\nvalue.txt linguist-generated=generated\nempty.txt linguist-generated=\n.env linguist-generated\n-literal.txt linguist-generated\n\"odd\\tline\\n.txt\" linguist-generated=true\n";
+    std::fs::write(root.join(".gitattributes"), attributes)?;
+    let names = [
+        "set.txt",
+        "true.txt",
+        "unset.txt",
+        "false.txt",
+        "upper.txt",
+        "value.txt",
+        "empty.txt",
+        "plain.txt",
+        ".env",
+        "-literal.txt",
+        "odd\tline\n.txt",
+    ];
+    for name in names {
+        std::fs::write(root.join(name), "before\n")?;
+    }
+    worktrees::git(root, &["add", "."], None).await?;
+    worktrees::git(root, &["commit", "-m", "attribute base"], None).await?;
+    worktrees::git(root, &["branch", "attribute-base"], None).await?;
+    for name in names {
+        std::fs::write(root.join(name), "after\n")?;
+    }
+    let status = ok(&app, "GET", "git/review-status", Value::Null).await?;
+    assert_eq!(status["generated_available"], true);
+    assert_eq!(status["hidden"], 1);
+    for file in status["files"].as_array().unwrap() {
+        let path = file["path"].as_str().unwrap();
+        assert_ne!(path, ".env");
+        assert_eq!(
+            file["generated"],
+            json!(matches!(
+                path,
+                "set.txt" | "true.txt" | "-literal.txt" | "odd\tline\n.txt"
+            )),
+            "{path}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join(".gitattributes"))?,
+        attributes
+    );
+    worktrees::git(root, &["commit", "-am", "attribute changes"], None).await?;
+    let source = ok(
+        &app,
+        "POST",
+        "git/sources",
+        json!({"root":root,"kind":"branch","base_ref":"attribute-base","head_ref":"HEAD"}),
+    )
+    .await?;
+    assert_eq!(source["generated_available"], true);
+    assert_eq!(source["hidden"], 1);
+    assert_eq!(
+        source["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["generated"] == true)
+            .count(),
+        4
+    );
+    let preview = ok(
+        &app,
+        "GET",
+        &format!(
+            "git/sources/{}/diff?path=set.txt",
+            source["id"].as_str().unwrap()
+        ),
+        Value::Null,
+    )
+    .await?;
+    assert_eq!(
+        preview["source"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["path"] == "set.txt")
+            .unwrap()["generated"],
+        true
+    );
+    std::fs::write(root.join(".gitattributes"), ".env linguist-generated\n")?;
+    std::fs::write(root.join("plain.txt"), "visible\n")?;
+    std::fs::write(root.join(".env"), "hidden\n")?;
+    let status = ok(&app, "GET", "git/review-status", Value::Null).await?;
+    assert_eq!(status["generated_available"], false);
+    assert!(
+        status["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["generated"] == false)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn changes_surface_media_sides_use_magic_scoped_bytes_and_never_expose_html_or_svg()
+-> Result<()> {
+    let (_temp, app) = fixture()?;
+    let root = &app.default_workspace;
+    init_git(root).await?;
+    let png=STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/2ZkAAAAASUVORK5CYII=")?;
+    std::fs::write(root.join("picture.bin"), &png)?;
+    worktrees::git(root, &["add", "picture.bin"], None).await?;
+    worktrees::git(root, &["commit", "-m", "media base"], None).await?;
+    let jpeg = b"\xff\xd8\xff\xe0\x00\x10JPEG magic fixture";
+    std::fs::write(root.join("picture.bin"), jpeg)?;
+    let old = ok(
+        &app,
+        "GET",
+        "git/review-file?path=picture.bin&side=old",
+        Value::Null,
+    )
+    .await?;
+    let new = ok(
+        &app,
+        "GET",
+        "git/review-file?path=picture.bin&side=new",
+        Value::Null,
+    )
+    .await?;
+    assert_eq!(old["content_type"], "image/png");
+    assert_eq!(new["content_type"], "image/jpeg");
+    assert_eq!(
+        old["data_url"],
+        format!("data:image/png;base64,{}", STANDARD.encode(&png))
+    );
+    assert_eq!(
+        new["data_url"],
+        format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg))
+    );
+    assert_eq!(old["digest"], new["digest"]);
+    for (name, bytes, mime) in [
+        ("gif.bin", b"GIF89a fixture".as_slice(), Some("image/gif")),
+        (
+            "webp.bin",
+            b"RIFF\x04\0\0\0WEBP".as_slice(),
+            Some("image/webp"),
+        ),
+        (
+            "pdf.bin",
+            b"%PDF-1.7\nfixture\n%%EOF".as_slice(),
+            Some("application/pdf"),
+        ),
+        (
+            "fake.png",
+            b"<svg xmlns='http://www.w3.org/2000/svg'></svg>".as_slice(),
+            None,
+        ),
+        (
+            "fake.pdf",
+            b"<html><script>fixture</script></html>".as_slice(),
+            None,
+        ),
+        ("plain.bin", b"\0not a media image".as_slice(), None),
+    ] {
+        std::fs::write(root.join(name), bytes)?;
+        let file = ok(
+            &app,
+            "GET",
+            &format!("git/review-file?path={name}&side=new"),
+            Value::Null,
+        )
+        .await?;
+        assert_eq!(file["content_type"], json!(mime), "{name}");
+        assert_eq!(file["data_url"].is_string(), mime.is_some(), "{name}");
+    }
+    std::fs::write(root.join(".env.png"), &png)?;
+    assert_ne!(
+        api(
+            &app,
+            "GET",
+            "git/review-file?path=.env.png&side=new",
+            Value::Null
+        )
+        .await?
+        .0,
+        200
+    );
+    let mut large = png;
+    large.resize(1_000_001, 0);
+    std::fs::write(root.join("large.png"), large)?;
+    assert_ne!(
+        api(
+            &app,
+            "GET",
+            "git/review-file?path=large.png&side=new",
+            Value::Null
+        )
+        .await?
+        .0,
+        200
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn changes_surface_working_branch_compares_merge_base_to_disk_without_changing_legacy_sources()
+-> Result<()> {
+    let (_temp, app) = fixture()?;
+    let root = &app.default_workspace;
+    init_git(root).await?;
+    for name in ["code.txt", "deleted.txt", "swap.txt"] {
+        std::fs::write(root.join(name), "before\n")?;
+    }
+    std::fs::write(root.join(".gitattributes"), "gen* linguist-generated\n")?;
+    worktrees::git(root, &["add", "."], None).await?;
+    worktrees::git(root, &["commit", "-m", "branch base"], None).await?;
+    worktrees::git(root, &["branch", "baseline"], None).await?;
+    std::fs::write(root.join("code.txt"), "indexed\n")?;
+    worktrees::git(root, &["add", "code.txt"], None).await?;
+    std::fs::write(root.join("code.txt"), "working\n")?;
+    std::fs::remove_file(root.join("deleted.txt"))?;
+    std::fs::write(root.join("gen-new.txt"), "generated\n")?;
+    std::fs::write(root.join("new.txt"), "new without newline")?;
+    worktrees::git(root, &["rm", "--cached", "swap.txt"], None).await?;
+    std::fs::write(root.join("swap.txt"), "recreated\n")?;
+    let index = std::fs::read(root.join(".git/index"))?;
+    let fixed = ok(
+        &app,
+        "POST",
+        "git/sources",
+        json!({"root":root,"kind":"branch","base_ref":"baseline","head_ref":"HEAD"}),
+    )
+    .await?;
+    assert_eq!(fixed["files"], json!([]));
+    assert_eq!(fixed["working_tree"], false);
+    let working=ok(&app,"POST","git/sources",json!({"root":root,"kind":"branch","base_ref":"baseline","head_ref":"HEAD","working_tree":true})).await?;
+    assert_eq!(working["working_tree"], true);
+    assert_eq!(working["base_sha"], working["head_sha"]);
+    assert_eq!(working["files"].as_array().unwrap().len(), 5);
+    assert_eq!(working["generated_available"], true);
+    assert_eq!(working["additions"], 4);
+    assert_eq!(working["deletions"], 3);
+    let id = working["id"].as_str().unwrap();
+    let code = ok(
+        &app,
+        "GET",
+        &format!("git/sources/{id}/diff?path=code.txt"),
+        Value::Null,
+    )
+    .await?;
+    assert!(code["diff"].as_str().unwrap().contains("-before\n+working"));
+    assert!(!code["diff"].as_str().unwrap().contains("indexed"));
+    let old = ok(
+        &app,
+        "GET",
+        &format!("git/review-file?source_id={id}&path=code.txt&side=old"),
+        Value::Null,
+    )
+    .await?;
+    let new = ok(
+        &app,
+        "GET",
+        &format!("git/review-file?source_id={id}&path=code.txt&side=new"),
+        Value::Null,
+    )
+    .await?;
+    assert_eq!(old["content"], "before\n");
+    assert_eq!(new["content"], "working\n");
+    assert_eq!(old["digest"], code["digest"]);
+    assert_eq!(new["digest"], code["digest"]);
+    let untracked = ok(
+        &app,
+        "GET",
+        &format!("git/sources/{id}/diff?path=new.txt"),
+        Value::Null,
+    )
+    .await?;
+    assert!(
+        untracked["diff"]
+            .as_str()
+            .unwrap()
+            .contains("+new without newline\n\\ No newline at end of file")
+    );
+    let untracked_old = ok(
+        &app,
+        "GET",
+        &format!("git/review-file?source_id={id}&path=new.txt&side=old"),
+        Value::Null,
+    )
+    .await?;
+    assert_eq!(untracked_old["content"], "");
+    let swap = ok(
+        &app,
+        "GET",
+        &format!("git/sources/{id}/diff?path=swap.txt"),
+        Value::Null,
+    )
+    .await?;
+    assert!(
+        swap["diff"]
+            .as_str()
+            .unwrap()
+            .contains("-before\n+recreated")
+    );
+    let deleted = ok(
+        &app,
+        "GET",
+        &format!("git/review-file?source_id={id}&path=deleted.txt&side=new"),
+        Value::Null,
+    )
+    .await?;
+    assert_eq!(deleted["content"], "");
+    ok(&app,"POST","git/comments",json!({"root":root,"path":"code.txt","source_id":id,"digest":code["digest"],"line":1,"side":"new","text":"working comment"})).await?;
+    std::fs::write(root.join("code.txt"), "updated\n")?;
+    let next = ok(
+        &app,
+        "GET",
+        &format!("git/sources/{id}/diff?path=code.txt"),
+        Value::Null,
+    )
+    .await?;
+    assert_ne!(next["digest"], code["digest"]);
+    assert_eq!(next["comments"][0]["stale"], true);
+    let fixed = ok(
+        &app,
+        "GET",
+        &format!("git/sources/{}", fixed["id"].as_str().unwrap()),
+        Value::Null,
+    )
+    .await?;
+    assert_eq!(fixed["files"], json!([]));
+    assert_eq!(std::fs::read(root.join(".git/index"))?, index);
+    Ok(())
+}
+
+#[tokio::test]
+async fn changes_surface_default_branch_uses_only_existing_remote_refs_without_network()
+-> Result<()> {
+    let (_temp, app) = fixture()?;
+    let root = &app.default_workspace;
+    init_git(root).await?;
+    std::fs::write(root.join("a"), "base\n")?;
+    worktrees::git(root, &["add", "a"], None).await?;
+    worktrees::git(root, &["commit", "-m", "base"], None).await?;
+    worktrees::git(root, &["branch", "main"], None).await?;
+    assert!(ok(&app, "GET", "git/refs", Value::Null).await?["default_branch"].is_null());
+    worktrees::git(
+        root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://example.invalid/fixture-only",
+        ],
+        None,
+    )
+    .await?;
+    assert!(ok(&app, "GET", "git/refs", Value::Null).await?["default_branch"].is_null());
+    worktrees::git(
+        root,
+        &["update-ref", "refs/remotes/origin/master", "HEAD"],
+        None,
+    )
+    .await?;
+    assert_eq!(
+        ok(&app, "GET", "git/refs", Value::Null).await?["default_branch"],
+        "origin/master"
+    );
+    worktrees::git(
+        root,
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+        None,
+    )
+    .await?;
+    assert_eq!(
+        ok(&app, "GET", "git/refs", Value::Null).await?["default_branch"],
+        "origin/main"
+    );
+    worktrees::git(
+        root,
+        &["update-ref", "refs/remotes/origin/develop", "HEAD"],
+        None,
+    )
+    .await?;
+    worktrees::git(
+        root,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/develop",
+        ],
+        None,
+    )
+    .await?;
+    assert_eq!(
+        ok(&app, "GET", "git/refs", Value::Null).await?["default_branch"],
+        "origin/develop"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn changes_surface_repository_selection_and_non_git_states_are_scoped() -> Result<()> {
+    let (temp, app) = fixture()?;
+    let root = &app.default_workspace;
+    let state = ok(&app, "GET", "git/review-status", Value::Null).await?;
+    assert_eq!(state["repository"], false);
+    assert_eq!(state["reason"], "not-git-repository");
+    assert!(!root.join(".git").exists());
+    assert_ne!(
+        api(&app, "POST", "git/init", json!({"root":root})).await?.0,
+        200
+    );
+    ok(
+        &app,
+        "POST",
+        "git/init",
+        json!({"root":root,"reviewed":true}),
+    )
+    .await?;
+    let second = temp.path().join("second");
+    std::fs::create_dir(&second)?;
+    let second = second.canonicalize()?;
+    init_git(&second).await?;
+    let foreign = temp.path().join("foreign");
+    std::fs::create_dir(&foreign)?;
+    let foreign = foreign.canonicalize()?;
+    init_git(&foreign).await?;
+    let mut project = app.store.entity("project", "default")?.unwrap();
+    project["folders"] = json!([{"id":"primary","path":root},{"id":"secondary","path":second}]);
+    app.store.put("project", "default", project)?;
+    let selection = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("repository_root", second.to_str().unwrap())
+        .finish();
+    let selected = ok(
+        &app,
+        "GET",
+        &format!("git/review-status?{selection}"),
+        Value::Null,
+    )
+    .await?;
+    assert_eq!(selected["root"], second.to_string_lossy().as_ref());
+    let repos = ok(
+        &app,
+        "GET",
+        &format!("git/repositories?{selection}"),
+        Value::Null,
+    )
+    .await?;
+    assert_eq!(repos["repositories"].as_array().unwrap().len(), 2);
+    let selection = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("repository_root", foreign.to_str().unwrap())
+        .finish();
+    assert_ne!(
+        api(
+            &app,
+            "GET",
+            &format!("git/review-status?{selection}"),
+            Value::Null
+        )
+        .await?
+        .0,
+        200
+    );
+    let child = root.join("child");
+    std::fs::create_dir(&child)?;
+    let nested = Workbench::open(temp.path().join("nested-data"), child.clone())?;
+    let state = ok(&nested, "GET", "git/review-status", Value::Null).await?;
+    assert_eq!(state["reason"], "repository-root-outside-scope");
+    assert_ne!(
+        api(
+            &nested,
+            "POST",
+            "git/init",
+            json!({"root":child,"reviewed":true})
+        )
+        .await?
+        .0,
+        200
+    );
+    assert!(!child.join(".git").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn changes_surface_counts_full_sides_and_combined_diff_preserve_git_identity() -> Result<()> {
+    let (_temp, app) = fixture()?;
+    let root = &app.default_workspace;
+    init_git(root).await?;
+    let base = (0..30).map(|n| format!("line {n}\n")).collect::<String>();
+    std::fs::write(root.join("code.txt"), &base)?;
+    worktrees::git(root, &["add", "code.txt"], None).await?;
+    worktrees::git(root, &["commit", "-m", "base"], None).await?;
+    worktrees::git(root, &["branch", "baseline"], None).await?;
+    let indexed = base.replace("line 1\n", "index one\n");
+    std::fs::write(root.join("code.txt"), &indexed)?;
+    worktrees::git(root, &["add", "code.txt"], None).await?;
+    let current = indexed.replace("line 25\n", "working last\n");
+    std::fs::write(root.join("code.txt"), &current)?;
+    std::fs::write(root.join("new\tline\n.txt"), "new\nlast")?;
+    std::fs::write(root.join("binary"), [0, 1, 2])?;
+    std::fs::write(root.join(".env"), "protected\n")?;
+    let status = ok(&app, "GET", "git/review-status", Value::Null).await?;
+    assert_eq!(status["additions"], 4);
+    assert_eq!(status["deletions"], 2);
+    let code = status["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "code.txt")
+        .unwrap();
+    assert_eq!(code["index_additions"], 1);
+    assert_eq!(code["index_deletions"], 1);
+    assert_eq!(code["worktree_additions"], 1);
+    assert_eq!(code["worktree_deletions"], 1);
+    assert!(
+        status["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["path"] != ".env")
+    );
+    let binary = status["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "binary")
+        .unwrap();
+    assert_eq!(binary["binary"], true);
+    assert!(binary["additions"].is_null());
+    let unstaged_old = ok(
+        &app,
+        "GET",
+        "git/review-file?path=code.txt&side=old",
+        Value::Null,
+    )
+    .await?;
+    assert_eq!(unstaged_old["content"], indexed);
+    let staged_old = ok(
+        &app,
+        "GET",
+        "git/review-file?path=code.txt&side=old&staged=true",
+        Value::Null,
+    )
+    .await?;
+    assert_eq!(staged_old["content"], base);
+    let staged_new = ok(
+        &app,
+        "GET",
+        "git/review-file?path=code.txt&side=new&staged=true",
+        Value::Null,
+    )
+    .await?;
+    assert_eq!(staged_new["content"], indexed);
+    let combined = ok(
+        &app,
+        "GET",
+        "git/review-diff?path=code.txt&mode=uncommitted",
+        Value::Null,
+    )
+    .await?;
+    assert!(combined["diff"].as_str().unwrap().contains("+index one"));
+    assert!(combined["diff"].as_str().unwrap().contains("+working last"));
+    assert_eq!(combined["hunks"], json!([]));
+    assert_eq!(combined["comments"], json!([]));
+    let combined_old = ok(
+        &app,
+        "GET",
+        "git/review-file?path=code.txt&side=old&mode=uncommitted",
+        Value::Null,
+    )
+    .await?;
+    assert_eq!(combined_old["content"], base);
+    assert_eq!(combined_old["digest"], combined["digest"]);
+    assert_ne!(
+        api(
+            &app,
+            "GET",
+            "git/review-file?path=.env&side=new",
+            Value::Null
+        )
+        .await?
+        .0,
+        200
+    );
+    assert_ne!(
+        api(
+            &app,
+            "GET",
+            "git/review-file?path=code.txt&side=new&digest=stale",
+            Value::Null
+        )
+        .await?
+        .0,
+        200
+    );
+    worktrees::git(root, &["commit", "-m", "index change"], None).await?;
+    let source = ok(
+        &app,
+        "POST",
+        "git/sources",
+        json!({"root":root,"kind":"branch","base_ref":"baseline","head_ref":"HEAD"}),
+    )
+    .await?;
+    assert_eq!(source["files"][0]["additions"], 1);
+    assert_eq!(source["files"][0]["deletions"], 1);
+    assert_eq!(source["files"][0]["change_kind"], "M");
+    let source_old = ok(
+        &app,
+        "GET",
+        &format!(
+            "git/review-file?path=code.txt&side=old&source_id={}",
+            source["id"].as_str().unwrap()
+        ),
+        Value::Null,
+    )
+    .await?;
+    let source_new = ok(
+        &app,
+        "GET",
+        &format!(
+            "git/review-file?path=code.txt&side=new&source_id={}",
+            source["id"].as_str().unwrap()
+        ),
+        Value::Null,
+    )
+    .await?;
+    assert_eq!(source_old["content"], base);
+    assert_eq!(source_new["content"], indexed);
+    assert_eq!(std::fs::read_to_string(root.join("code.txt"))?, current);
+    Ok(())
+}
+
+#[tokio::test]
+async fn changes_surface_revert_is_digest_bound_index_preserving_and_confirms_deletion()
+-> Result<()> {
+    let (_temp, app) = fixture()?;
+    let root = &app.default_workspace;
+    init_git(root).await?;
+    let base = (0..35).map(|n| format!("line {n}\n")).collect::<String>();
+    std::fs::write(root.join("code.txt"), &base)?;
+    std::fs::write(root.join("binary"), [0, 1, 2])?;
+    std::fs::write(root.join("deleted"), "restore me\n")?;
+    std::fs::write(root.join("eof"), "before")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("code.txt", root.join("link"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(root.join("deleted"), std::fs::Permissions::from_mode(0o755))?;
+    }
+    worktrees::git(root, &["add", "."], None).await?;
+    worktrees::git(root, &["commit", "-m", "base"], None).await?;
+    let indexed = base.replace("line 0\n", "indexed\n");
+    std::fs::write(root.join("code.txt"), &indexed)?;
+    worktrees::git(root, &["add", "code.txt"], None).await?;
+    let current = indexed
+        .replace("line 3\n", "working first\n")
+        .replace("line 28\n", "working last\n");
+    std::fs::write(root.join("code.txt"), &current)?;
+    let index = std::fs::read(root.join(".git/index"))?;
+    let preview = ok(&app, "GET", "git/diff?path=code.txt", Value::Null).await?;
+    let mut request =
+        json!({"root":root,"path":"code.txt","digest":preview["digest"],"hunk_id":"forged"});
+    assert_ne!(
+        api(&app, "POST", "git/revert", request.clone()).await?.0,
+        200
+    );
+    request["hunk_id"] = json!(42);
+    assert_ne!(
+        api(&app, "POST", "git/revert", request.clone()).await?.0,
+        200
+    );
+    assert_eq!(std::fs::read_to_string(root.join("code.txt"))?, current);
+    request["hunk_id"] = preview["hunks"][0]["id"].clone();
+    std::fs::write(root.join(".git/index.lock"), "foreign lock")?;
+    assert_ne!(
+        api(&app, "POST", "git/revert", request.clone()).await?.0,
+        200
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(".git/index.lock"))?,
+        "foreign lock"
+    );
+    std::fs::remove_file(root.join(".git/index.lock"))?;
+    ok(&app, "POST", "git/revert", request.clone()).await?;
+    assert_eq!(
+        std::fs::read_to_string(root.join("code.txt"))?,
+        indexed.replace("line 28\n", "working last\n")
+    );
+    assert_eq!(std::fs::read(root.join(".git/index"))?, index);
+    assert_ne!(api(&app, "POST", "git/revert", request).await?.0, 200);
+    let preview = ok(&app, "GET", "git/diff?path=code.txt", Value::Null).await?;
+    ok(
+        &app,
+        "POST",
+        "git/revert",
+        json!({"root":root,"path":"code.txt","digest":preview["digest"]}),
+    )
+    .await?;
+    assert_eq!(std::fs::read_to_string(root.join("code.txt"))?, indexed);
+    std::fs::write(root.join("binary"), [0, 9, 8])?;
+    std::fs::remove_file(root.join("deleted"))?;
+    for path in ["binary", "deleted"] {
+        let preview = ok(&app, "GET", &format!("git/diff?path={path}"), Value::Null).await?;
+        ok(
+            &app,
+            "POST",
+            "git/revert",
+            json!({"root":root,"path":path,"digest":preview["digest"]}),
+        )
+        .await?;
+    }
+    assert_eq!(std::fs::read(root.join("binary"))?, [0, 1, 2]);
+    assert_eq!(
+        std::fs::read_to_string(root.join("deleted"))?,
+        "restore me\n"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_ne!(
+            std::fs::metadata(root.join("deleted"))?
+                .permissions()
+                .mode()
+                & 0o111,
+            0
+        );
+    }
+    std::fs::write(root.join("eof"), "after")?;
+    let eof = ok(&app, "GET", "git/diff?path=eof", Value::Null).await?;
+    ok(
+        &app,
+        "POST",
+        "git/revert",
+        json!({"root":root,"path":"eof","digest":eof["digest"],"hunk_id":eof["hunks"][0]["id"]}),
+    )
+    .await?;
+    assert_eq!(std::fs::read(root.join("eof"))?, b"before");
+    std::fs::write(root.join("new.txt"), "new file")?;
+    let preview = ok(&app, "GET", "git/diff?path=new.txt", Value::Null).await?;
+    let request = json!({"root":root,"path":"new.txt","digest":preview["digest"]});
+    assert_ne!(
+        api(&app, "POST", "git/revert", request.clone()).await?.0,
+        200
+    );
+    assert!(root.join("new.txt").exists());
+    let mut request = request;
+    request["delete_untracked"] = json!(true);
+    ok(&app, "POST", "git/revert", request).await?;
+    assert!(!root.join("new.txt").exists());
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(root.join("link"))?;
+        let link = ok(&app, "GET", "git/diff?path=link", Value::Null).await?;
+        assert_ne!(api(&app,"POST","git/revert",json!({"root":root,"path":"link","digest":link["digest"],"hunk_id":link["hunks"][0]["id"]})).await?.0,200);
+        assert!(!root.join("link").exists());
+    }
+    assert_eq!(std::fs::read(root.join(".git/index"))?, index);
+    assert!(!root.join(".git/index.lock").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn changes_surface_unborn_comparison_and_large_file_limits_are_explicit() -> Result<()> {
+    let (_temp, app) = fixture()?;
+    let root = &app.default_workspace;
+    init_git(root).await?;
+    std::fs::write(root.join("new.txt"), "index\n")?;
+    worktrees::git(root, &["add", "new.txt"], None).await?;
+    std::fs::write(root.join("new.txt"), "work\nlast")?;
+    let status = ok(&app, "GET", "git/review-status", Value::Null).await?;
+    assert_eq!(status["metrics_basis"], "empty-tree");
+    assert_eq!(status["additions"], 2);
+    assert_eq!(status["deletions"], 0);
+    assert_eq!(status["index_additions"], 1);
+    assert_eq!(status["worktree_additions"], 2);
+    assert_eq!(status["worktree_deletions"], 1);
+    let preview = ok(
+        &app,
+        "GET",
+        "git/review-diff?path=new.txt&mode=uncommitted",
+        Value::Null,
+    )
+    .await?;
+    assert!(
+        preview["diff"]
+            .as_str()
+            .unwrap()
+            .contains("+work\n+last\n\\ No newline at end of file")
+    );
+    let old = ok(
+        &app,
+        "GET",
+        "git/review-file?path=new.txt&mode=uncommitted&side=old",
+        Value::Null,
+    )
+    .await?;
+    assert_eq!(old["content"], "");
+    assert_eq!(old["digest"], preview["digest"]);
+    std::fs::write(root.join("large.txt"), vec![b'x'; 1_000_001])?;
+    let status = ok(&app, "GET", "git/review-status", Value::Null).await?;
+    assert_eq!(status["metrics_complete"], false);
+    let file = status["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "large.txt")
+        .unwrap();
+    assert_eq!(file["limited"], true);
+    assert!(file["additions"].is_null());
+    assert_eq!(file["binary"], false);
+    Ok(())
+}
+
+#[tokio::test]
 async fn context_git_summary_counts_net_head_changes_and_excludes_protected_paths() -> Result<()> {
     let (_t, app) = fixture()?;
     let root = &app.default_workspace;

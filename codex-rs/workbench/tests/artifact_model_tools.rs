@@ -89,6 +89,172 @@ async fn automatic_local_tool(
     Ok(result)
 }
 #[tokio::test]
+async fn office_delivery_verifies_actual_text_and_rejects_unchecked_content() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("workspace");
+    std::fs::create_dir(&root)?;
+    let app = Workbench::open(temp.path().join("data"), root.clone())?;
+    let ctx = context(app, "verified-doc", "workspace-write").await?;
+    let bytes = document("Serial 0017")?;
+    std::fs::write(root.join("doc.docx"), &bytes)?;
+    for (id, contains, ok) in [
+        ("missing", json!(["0031"]), false),
+        ("empty", json!([]), false),
+        ("read-back", json!(["Serial", "0017"]), true),
+    ] {
+        let result = automatic_local_tool(
+            ctx.clone(),
+            "artifact_open",
+            json!({"path":"doc.docx","delivery_check":{"contains":contains}}),
+            id,
+        )
+        .await?;
+        assert_eq!(result["ok"], ok, "{result}");
+        if ok {
+            assert_eq!(
+                result["verified_files"]["doc.docx"],
+                codex_workbench::types::sha(&bytes)
+            );
+            assert!(!ctx.progress.lock().await.blocked());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unreadable_native_cells_cannot_receive_office_or_command_delivery_receipts() -> Result<()>
+{
+    use codex_workbench::artifacts::{edited, objects, parse};
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("workspace");
+    std::fs::create_dir(&root)?;
+    let app = Workbench::open(temp.path().join("data"), root.clone())?;
+    let ctx = context(app, "contrast", "workspace-write").await?;
+    let path = "table.pptx";
+    let generated = objects::create_presentation(
+        &json!([{"title":"销量","body":"","table":[["地区"],["华东"]]}]),
+    )?;
+    let view = parse(path, &generated)?;
+    let cell = view["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["text"] == "华东")
+        .unwrap();
+    let unreadable = edited(
+        path,
+        &generated,
+        &json!({
+            "parts":[], "style_edits":[{"id":cell["id"],"style":{"color":"#FFFFFF"}}]
+        }),
+    )?;
+    std::fs::write(root.join(path), &unreadable)?;
+    for (tool, args) in [
+        (
+            "artifact_open",
+            json!({"path":path,"delivery_check":{"contains":["华东"]}}),
+        ),
+        (
+            "run_command",
+            json!({"command":"wc -c < table.pptx","delivery_check":{
+                "paths":[path],"expected_last_line":unreadable.len().to_string()
+            }}),
+        ),
+    ] {
+        let result = automatic_local_tool(ctx.clone(), tool, args, tool).await?;
+        assert_eq!(result["ok"], false, "{result}");
+        assert!(result["verified_files"].is_null(), "{result}");
+        assert!(result.to_string().contains("第 2 行第 1 列"), "{result}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_presentation_delivers_editable_slides_without_overwriting() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("workspace");
+    std::fs::create_dir(&root)?;
+    let app = Workbench::open(temp.path().join("data"), root.clone())?;
+    let ctx = context(app.clone(), "deck", "workspace-write").await?;
+    let args = json!({"path":"销售.pptx","slides":[{"title":"收入 & 进度","body":"10月 80 万元\n11月 <100> 万元"},{"title":"环比","body":"25%","table":[["城市","销售"],["杭州","80 万元"]]}]});
+    let created =
+        automatic_local_tool(ctx.clone(), "create_presentation", args.clone(), "create").await?;
+    assert_eq!(created["ok"], true, "{created}");
+    let path = root.join("销售.pptx");
+    let before = std::fs::read(&path)?;
+    let view = codex_workbench::artifacts::parse("销售.pptx", &before)?;
+    assert_eq!(
+        view["structure"]["sections"].as_array().map(Vec::len),
+        Some(2)
+    );
+    let text: Vec<_> = view["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["text"].as_str())
+        .collect();
+    for part in [
+        "收入 & 进度",
+        "10月 80 万元",
+        "11月 <100> 万元",
+        "环比",
+        "25%",
+    ] {
+        assert!(text.contains(&part), "{text:?}");
+    }
+    let checked = automatic_local_tool(
+        ctx.clone(),
+        "artifact_open",
+        json!({"path":"销售.pptx","delivery_check":{"contains":["环比","城市","杭州","80 万元"]}}),
+        "table-check",
+    )
+    .await?;
+    assert_eq!(checked["ok"], true, "{checked}");
+    let mut archive = zip::ZipArchive::new(Cursor::new(&before))?;
+    let mut slide = String::new();
+    archive
+        .by_name("ppt/slides/slide2.xml")?
+        .read_to_string(&mut slide)?;
+    let tree = codex_workbench::artifacts::xml::parse(&slide)?;
+    let mut tables = Vec::new();
+    tree.descendants("tbl", &mut tables);
+    assert_eq!(tables.len(), 1);
+    let mut cells = Vec::new();
+    tables[0].descendants("tc", &mut cells);
+    assert_eq!(cells.len(), 4);
+    for cell in cells {
+        assert!(
+            cell.child("tcPr")
+                .and_then(|p| p.child("solidFill"))
+                .is_some()
+        );
+    }
+    assert!(
+        codex_workbench::artifacts::objects::create_presentation(
+            &json!([{"title":"错表","body":"","table":[["第一列","第二列"],["缺少一格"]]}])
+        )
+        .is_err()
+    );
+    let duplicate =
+        automatic_local_tool(ctx.clone(), "create_presentation", args, "duplicate").await?;
+    assert_eq!(duplicate["ok"], false);
+    assert_eq!(std::fs::read(&path)?, before);
+    let receipt = json!({"edit_id":created["result"]["edit_id"]});
+    let restored = automatic_local_tool(ctx, "edit_restore", receipt, "undo").await?;
+    assert_eq!(restored["ok"], true, "{restored}");
+    assert!(!path.exists());
+    let readonly = context(app, "deck-readonly", "read-only").await?;
+    assert!(
+        !tools::catalog(&readonly)
+            .await?
+            .iter()
+            .any(|s| s["name"] == "create_presentation")
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn typed_binary_edit_uses_automatic_dispatch_versions_and_reversible_evidence() -> Result<()>
 {
     let temp = tempfile::tempdir()?;

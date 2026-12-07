@@ -47,11 +47,11 @@ pub(crate) async fn refresh_read_states(
     let _query = app.runtime.session_queries.acquire().await?;
     let setup = async {
         let home = sessions::home(app)?;
-        let connection = Connection::open(app, &home, None).await?;
+        let connection = Connection::open_pooled(app, &home, None).await?;
         Ok::<_, anyhow::Error>((home, connection))
     }
     .await;
-    let (home, mut connection) = match setup {
+    let (home, connection) = match setup {
         Ok(value) => value,
         Err(error) => {
             if force {
@@ -65,6 +65,7 @@ pub(crate) async fn refresh_read_states(
             return Ok(());
         }
     };
+    let mut all_ok = true;
     for id in selected {
         // A delete/mark may have completed while waiting for the query permit.
         if app.store.entity("thread", &id)?.is_none() {
@@ -99,12 +100,13 @@ pub(crate) async fn refresh_read_states(
                 json!({"thread_id":id,"basis":current,"read_state":state,"observed_at":crate::types::now()})
             }
             Err(error) => {
+                all_ok = false;
                 json!({"thread_id":id,"basis":current,"read_state":null,"reason":error.to_string(),"observed_at":crate::types::now()})
             }
         };
         app.store.put("thread_read_state", &id, value)?;
     }
-    let closed = connection.close().await;
+    let closed = connection.release(app, all_ok).await;
     if force {
         closed
     } else {

@@ -1,6 +1,6 @@
 import type { RunEvent } from '../types'
 
-export type TextSegment = { kind: 'text'; id: string; text: string; phase?: RunEvent['phase']; complete: boolean }
+export type TextSegment = { kind: 'text'; id: string; text: string; phase?: RunEvent['phase']; complete: boolean; startedAtMs?: number }
 export type ToolSegment = { kind: 'tool'; id: string; tool: string; summary: string; args: unknown; output: string; status: 'running' | 'waiting' | 'success' | 'error' | 'denied' | 'stopped'; at?: number; duration?: number; source?:RunEvent['source']; parentId?:string; batchId?:string|null }
 export type InputSegment={kind:'input';id:string;text:string;attachments?:RunEvent['attachments']}
 export type ConversationSegment = TextSegment | ToolSegment | InputSegment
@@ -32,6 +32,7 @@ export function conversationSegments(events: RunEvent[], finalContent = '', runn
     if (event.kind.startsWith('assistant_message_') && event.item_id) {
       const segment = textSegment(`message:${event.turn_id ?? ''}:${event.item_id}`)
       if (event.phase != null) segment.phase = event.phase
+      if (event.kind !== 'assistant_message_completed') segment.startedAtMs ??= event.at_ms
       if (event.kind === 'assistant_message_delta' && !segment.complete) segment.text += event.text ?? ''
       if (event.kind === 'assistant_message_completed') { segment.text = event.text ?? segment.text; segment.complete = true }
     } else if (event.kind === 'note' || (!canonical && event.kind === 'status' && event.label && !event.label.startsWith('Codex '))) {

@@ -13,10 +13,39 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{File, Metadata, OpenOptions},
     io::Read,
-    path::Path,
+    path::{Component, Path},
     sync::Arc,
     time::{Duration, Instant},
 };
+
+pub(crate) mod checks;
+mod code_checks;
+pub(crate) mod legacy_command_checks;
+mod office_attempts;
+
+/// A later successful assertion covers only the same command and expected output.
+pub(crate) fn command_check_key(command: &Value, check: &Value) -> String {
+    let mut predicate = check.clone();
+    if let Some(paths) = check["paths"].as_array() {
+        predicate["paths"] = json!(
+            paths
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<BTreeSet<_>>()
+        );
+    }
+    let identity = json!([command, predicate]).to_string();
+    format!("command_check:{}", crate::types::sha(identity.as_bytes()))
+}
+
+pub(crate) fn bound_command_key(command: &Value, check: &Value, driver_digest: &Value) -> String {
+    let key = command_check_key(command, check);
+    if let Some(digest) = driver_digest.as_str() {
+        format!("{key}:{digest}")
+    } else {
+        key
+    }
+}
 
 const MAX_ENTRIES: usize = 30_000;
 const HASH_BYTES: u64 = 32_000_000;
@@ -79,6 +108,20 @@ fn regular(path: &Path) -> Result<File> {
     ensure!(file.metadata()?.is_file(), "交付物必须是普通文件");
     Ok(file)
 }
+pub(crate) fn excluded_entry(name: &std::ffi::OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(
+            ".git"
+                | "node_modules"
+                | "target"
+                | ".venv"
+                | "__pycache__"
+                | ".agent-state"
+                | ".agent-tmp"
+        )
+    )
+}
 fn scan(app: &Workbench, scope: &Scope) -> Result<Snapshot> {
     let fingerprint = project_roots::fingerprint(app, &scope.project, &scope.root)?;
     let mut snapshot = Snapshot {
@@ -98,18 +141,7 @@ fn scan(app: &Workbench, scope: &Scope) -> Result<Snapshot> {
             .filter_entry(|entry| {
                 entry.depth() == 0
                     || (!entry.file_type().is_symlink()
-                        && !matches!(
-                            entry.file_name().to_str(),
-                            Some(
-                                ".git"
-                                    | "node_modules"
-                                    | "target"
-                                    | ".venv"
-                                    | "__pycache__"
-                                    | ".agent-state"
-                                    | ".agent-tmp"
-                            )
-                        )
+                        && !excluded_entry(entry.file_name())
                         && crate::policy::safe_path(
                             &folder.path,
                             &app.data,
@@ -203,13 +235,75 @@ fn scope(ctx: &RunContext) -> Scope {
         root: ctx.root.clone(),
     }
 }
+/// Bind the foreground check to regular files under the current project grants.
+pub(crate) fn versions(ctx: &RunContext, paths: &Value) -> Result<BTreeMap<String, String>> {
+    let paths = paths
+        .as_array()
+        .filter(|ps| (1..=32).contains(&ps.len()))
+        .ok_or_else(|| anyhow::anyhow!("交付校验需要 1 至 32 个文件"))?;
+    let scope = scope(ctx);
+    let mut versions = BTreeMap::new();
+    let mut remaining = 64_000_000;
+    for entry in paths {
+        let raw = entry
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 4096)
+            .ok_or_else(|| anyhow::anyhow!("交付路径无效"))?;
+        ensure!(
+            Path::new(raw)
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
+            "需要项目相对路径"
+        );
+        crate::workspace::reject_symlinks(&ctx.app, &scope, raw)?;
+        let path = scope.path(&ctx.app, raw)?;
+        let file = regular(&path)?;
+        let metadata = file.metadata()?;
+        let size = metadata.len();
+        ensure!(
+            size > 0 && size <= remaining,
+            "交付校验需要非空文件，合计不超过 64 MB"
+        );
+        let mut bytes = Vec::new();
+        (&file).take(size + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 == size
+                && stamp(&std::fs::symlink_metadata(&path)?) == stamp(&metadata),
+            "读取交付文件期间版本发生变化"
+        );
+        if crate::artifacts::extension(raw) == "pptx" {
+            crate::artifacts::office_table_check::check(&bytes)?;
+        }
+        ensure!(
+            versions
+                .insert(
+                    project_roots::display(&ctx.app, &scope.project, &scope.root, &path)?,
+                    crate::types::sha(&bytes)
+                )
+                .is_none(),
+            "交付路径重复"
+        );
+        remaining -= size;
+    }
+    Ok(versions)
+}
 pub async fn begin(ctx: &Arc<RunContext>) -> Result<()> {
     let ctx = ctx.clone();
     tokio::task::spawn_blocking(move || {
-        let value = scan(&ctx.app, &scope(&ctx))
+        let mut value = scan(&ctx.app, &scope(&ctx))
             .map(serde_json::to_value)
             .and_then(|v| Ok(v?))
             .unwrap_or_else(|_| json!({"unavailable":true}));
+        // Preserve even empty original directories when reconciling a failed cleanup.
+        if let Ok(entries) = ctx.root.read_dir()
+            && let Ok(names) = entries
+                .take(MAX_ENTRIES + 1)
+                .map(|entry| entry.map(|e| e.file_name().to_string_lossy().into_owned()))
+                .collect::<std::io::Result<Vec<_>>>()
+            && names.len() <= MAX_ENTRIES
+        {
+            value["original_entries"] = json!(names);
+        }
         ctx.app.store.put("delivery_baseline", &ctx.rid, value)
     })
     .await??;
@@ -278,14 +372,104 @@ fn collect(app: &Workbench, scope: &Scope, rid: &str) -> Result<Value> {
         json!({"version":1,"run_id":rid,"project_id":scope.project,"thread_id":scope.thread,"workspace":scope.root,"fingerprint":after.fingerprint,"files":files,"changes":changes,"limited":limited}),
     )
 }
+pub(crate) async fn preview(ctx: &Arc<RunContext>) -> Value {
+    review_delivery(ctx, false).await
+}
+
 pub async fn finish(ctx: &Arc<RunContext>) -> Value {
+    review_delivery(ctx, true).await
+}
+
+async fn review_delivery(ctx: &Arc<RunContext>, persist: bool) -> Value {
+    let progress = ctx.progress.lock().await.clone();
+    let receipt = progress.delivery_check.clone();
+    // A caller-supplied exact file contract already specifies every expected byte.
+    // It can be rechecked without a model round or a newer tool client.
+    let exact_files: Option<BTreeMap<_, _>> = ctx
+        .request
+        .acceptance
+        .iter()
+        .map(|c| {
+            (c["kind"] == "file_equals").then_some(())?;
+            Some((
+                c["path"].as_str()?.to_owned(),
+                crate::types::sha(c["expected"].as_str()?.as_bytes()),
+            ))
+        })
+        .collect();
+    let (receipt, source) = match receipt {
+        Some(receipt) => (Some(receipt), "tool"),
+        None => (exact_files.filter(|files| !files.is_empty()), "file_equals"),
+    };
     let ctx = ctx.clone();
     tokio::task::spawn_blocking(move || {
-        let value = collect(&ctx.app, &scope(&ctx), &ctx.rid).unwrap_or_else(|_| json!({"version":1,"run_id":ctx.rid,"files":[],"changes":[],"limited":true,"notice":"文件清单不完整，部分路径未能核验。"}));
-        ctx.app.store.put("run_delivery", &ctx.rid, value.clone())?;
-        ctx.app.store.delete("delivery_baseline", &ctx.rid)?;
+        let mut value = collect(&ctx.app, &scope(&ctx), &ctx.rid).unwrap_or_else(|_| json!({"version":1,"run_id":ctx.rid,"files":[],"changes":[],"limited":true,"notice":"文件清单不完整，部分路径未能核验。"}));
+        if let Some(files) = receipt {
+            let paths = json!(files.keys().collect::<Vec<_>>());
+            let verified = !files.is_empty() && versions(&ctx, &paths).is_ok_and(|now| now == files);
+            let changes = value["changes"].as_array();
+            // A revision may verify unchanged inputs and earlier versions alongside its output.
+            let scope_complete = verified && value["limited"] == false && changes.is_some_and(|changes|
+                !changes.is_empty() && changes.iter().all(|c|
+                    matches!(c["kind"].as_str(), Some("created" | "modified"))
+                    && c["path"].as_str().is_some_and(|p| files.contains_key(p))));
+            value["verification"] = json!({"status":if verified {"verified"} else {"unverified"},
+                "source":source, "versions":files, "covers_changes":scope_complete});
+            if scope_complete && !progress.failures.is_subset(&progress.probe_failures) {
+                let baseline = ctx.app.store.entity("delivery_baseline", &ctx.rid)?;
+                let recovered = if files.keys().all(|p| office_attempts::office_path(p)) {
+                    let calls = ctx.app.store.calls(&ctx.rid)?;
+                    office_attempts::superseded(&ctx.root, &progress, &files, &calls, baseline.as_ref().and_then(|v| v["original_entries"].as_array().map(Vec::as_slice)))
+                } else {
+                    let calls = ctx.app.store.code_closure_calls(&ctx.rid)?;
+                    let evidence = code_checks::reconcile(&ctx, &progress, &files, &calls, baseline.as_ref());
+                    let recovered = evidence.keys().cloned().collect();
+                    if !evidence.is_empty() {
+                        value["verification"]["recovered_checks"] = json!(evidence);
+                    }
+                    recovered
+                };
+                if !recovered.is_empty() {
+                    value["verification"]["superseded_failures"] = json!(recovered);
+                }
+            }
+        }
+        if persist {
+            ctx.app.store.put("run_delivery", &ctx.rid, value.clone())?;
+            ctx.app.store.delete("delivery_baseline", &ctx.rid)?;
+        }
         Ok::<_, anyhow::Error>(value)
     }).await.ok().and_then(Result::ok).unwrap_or_else(|| json!({"version":1,"files":[],"changes":[],"limited":true}))
+}
+fn authorized_delivery(
+    app: &Workbench,
+    scope: &Scope,
+    rid: &str,
+    fingerprint: &str,
+) -> Result<(Value, Option<Value>)> {
+    let run = app.store.run(rid)?;
+    ensure!(
+        run["request"]["workspace_id"] == scope.project
+            && run["request"]["workspace"].as_str() == scope.root.to_str(),
+        "原任务不属于当前项目目录"
+    );
+    ensure!(
+        run["thread_id"] == scope.thread
+            || app
+                .store
+                .conversation_messages(&scope.thread)?
+                .iter()
+                .any(|m| m["run_id"] == rid),
+        "原任务不属于当前聊天"
+    );
+    let delivery = app.store.entity("run_delivery", rid)?;
+    if let Some(delivery) = &delivery {
+        ensure!(
+            delivery["fingerprint"].as_str() == Some(fingerprint),
+            "原任务的项目目录授权或身份已变化"
+        );
+    }
+    Ok((run, delivery))
 }
 /// Every click resolves current authority; model text never grants file access.
 pub fn target(
@@ -296,6 +480,7 @@ pub fn target(
 ) -> Result<Value> {
     let raw = query
         .get("path")
+        .map(String::as_str)
         .ok_or_else(|| anyhow::anyhow!("缺少文件路径"))?;
     ensure!(
         !raw.is_empty() && raw.len() <= 4096 && !raw.contains('\0'),
@@ -305,42 +490,59 @@ pub fn target(
         !regex::Regex::new(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")?.is_match(raw),
         "文件入口不接受 URI 协议"
     );
+    let fingerprint = project_roots::fingerprint(app, &scope.project, &scope.root)?;
     if let Some(rid) = query.get("run_id") {
-        let run = app.store.run(rid)?;
-        ensure!(
-            run["request"]["workspace_id"] == scope.project
-                && run["request"]["workspace"].as_str() == scope.root.to_str(),
-            "原任务不属于当前项目目录"
-        );
-        ensure!(
-            run["thread_id"] == scope.thread
-                || app
-                    .store
-                    .conversation_messages(&scope.thread)?
-                    .iter()
-                    .any(|m| m["run_id"] == *rid),
-            "原任务不属于当前聊天"
-        );
-        if let Some(delivery) = app.store.entity("run_delivery", rid)? {
-            ensure!(
-                delivery["fingerprint"].as_str()
-                    == Some(project_roots::fingerprint(app, &scope.project, &scope.root)?.as_str()),
-                "原任务的项目目录授权或身份已变化"
-            );
+        authorized_delivery(app, scope, rid, &fingerprint)?;
+    }
+    // A bare filename in prose has no saved location. Check the root of each
+    // currently authorized folder, while recorded deliveries keep their path.
+    let mut candidate = None;
+    if !query.contains_key("run_id")
+        && Path::new(raw).file_name().is_some_and(|name| name == raw)
+        && matches!(
+            Path::new(raw).components().next(),
+            Some(Component::Normal(_))
+        )
+    {
+        for folder in project_roots::scoped(app, &scope.project, &scope.root)? {
+            let path = folder.path.join(raw);
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    ensure!(
+                        candidate.is_none(),
+                        "多个项目目录中存在同名文件，请使用完整路径"
+                    );
+                    candidate = Some(path);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            }
         }
+        ensure!(
+            candidate.is_some(),
+            "项目目录中找不到此文件，请核对文件位置和项目目录"
+        );
     }
     let path = project_roots::resolve(
         app,
         &scope.project,
         &scope.root,
-        raw,
+        candidate
+            .as_ref()
+            .and_then(|path| path.to_str())
+            .unwrap_or(raw),
         Permission::WorkspaceWrite,
     )?;
+    ensure!(
+        candidate
+            .as_ref()
+            .is_none_or(|candidate| candidate == &path),
+        "文件名指向符号链接或路径已变化"
+    );
     let raw = project_roots::display(app, &scope.project, &scope.root, &path)?;
     crate::workspace::reject_symlinks(app, scope, &raw)?;
     let mut file = regular(&path)?;
     let metadata = file.metadata()?;
-    let fingerprint = project_roots::fingerprint(app, &scope.project, &scope.root)?;
     ensure!(
         path.canonicalize()? == path
             && stamp(&std::fs::symlink_metadata(&path)?) == stamp(&metadata),
@@ -357,9 +559,24 @@ pub fn target(
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    let expected_digest = query.get("verified_sha256");
+    let limit = if download {
+        DOWNLOAD_BYTES
+    } else if expected_digest.is_some() {
+        checks::RECEIPT_BYTES
+    } else {
+        8192
+    };
+    if download || expected_digest.is_some() {
+        ensure!(size <= limit, "文件超过本次读取大小限制");
+    }
     let mut sample = Vec::new();
     (&mut file)
-        .take(if download { DOWNLOAD_BYTES + 1 } else { 8192 })
+        .take(if download || expected_digest.is_some() {
+            size + 1
+        } else {
+            limit
+        })
         .read_to_end(&mut sample)?;
     ensure!(
         stamp(&file.metadata()?) == stamp(&metadata)
@@ -368,6 +585,12 @@ pub fn target(
             && project_roots::fingerprint(app, &scope.project, &scope.root)? == fingerprint,
         "文件读取期间已变化"
     );
+    if let Some(expected) = expected_digest {
+        ensure!(
+            sample.len() as u64 == size && crate::types::sha(&sample) == *expected,
+            "文件已变化，请刷新验收记录后查看当前版本"
+        );
+    }
     let image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp");
     let kind = if crate::artifacts::supported(name) && size <= crate::artifacts::FILE_LIMIT as u64 {
         "artifact"

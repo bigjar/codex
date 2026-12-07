@@ -14,6 +14,7 @@ use std::{
 use tokio::io::AsyncReadExt;
 pub mod environments;
 mod file_search;
+pub(crate) mod git_surface;
 pub mod project_permissions;
 pub mod project_roots;
 
@@ -714,9 +715,45 @@ pub async fn handle(
         .map(String::as_str)
         .or_else(|| body["thread_id"].as_str())
         .unwrap_or("");
-    let scope = Scope::resolve(&app, project, tid)?;
+    let mut scope = Scope::resolve(&app, project, tid)?;
+    if matches!(parts.first(), Some(&"git" | &"forge"))
+        && let Some(root) = query
+            .get("repository_root")
+            .map(String::as_str)
+            .or_else(|| body["repository_root"].as_str())
+            .filter(|root| !root.is_empty())
+    {
+        scope = git_surface::select(&app, &scope, root).await?;
+    }
     if method == "GET" && matches!(parts, ["file-target"] | ["file-download"]) {
         return crate::deliveries::target(&app, &scope, query, parts == ["file-download"]);
+    }
+    if matches!(
+        (method, parts),
+        ("GET", ["delivery-checks"]) | ("POST", ["delivery-checks", "retry"])
+    ) {
+        let (rid, retry) = if method == "POST" {
+            (
+                body["run_id"].as_str(),
+                Some(
+                    body["check_id"]
+                        .as_str()
+                        .ok_or_else(|| anyhow::anyhow!("缺少验收项"))?
+                        .to_owned(),
+                ),
+            )
+        } else {
+            (query.get("run_id").map(String::as_str), None)
+        };
+        let rid = rid
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("缺少任务编号"))?
+            .to_owned();
+        let app = app.clone();
+        return tokio::task::spawn_blocking(move || {
+            crate::deliveries::checks::inspect(&app, &scope, &rid, retry.as_deref())
+        })
+        .await?;
     }
     if let ["artifacts", "sessions", rest @ ..] = parts {
         return crate::artifacts::sessions::handle(&app, &scope, method, rest, &body);
@@ -822,6 +859,22 @@ pub async fn handle(
             Ok(result)
         }
         ("GET", ["git"]) => git_status(&app, &scope).await,
+        ("GET", ["git", "repositories"]) => git_surface::repositories(&app, &scope).await,
+        ("GET", ["git", "review-status"]) => git_surface::status(&app, &scope).await,
+        ("GET", ["git", "review-file"]) => {
+            crate::git_review::file_content(&app, &scope, query).await
+        }
+        ("GET", ["git", "review-diff"]) => {
+            crate::git_review::review_diff(&app, &scope, query).await
+        }
+        ("POST", ["git", "init"]) => {
+            scope.writable(&app, &body)?;
+            git_surface::init(&app, &scope, &body).await
+        }
+        ("POST", ["git", "revert"]) => {
+            scope.writable(&app, &body)?;
+            crate::git_review::revert(&app, &scope, &body).await
+        }
         ("GET", ["git", "summary"]) => git_summary(&app, &scope).await,
         (_, ["git", "delivery", rest @ ..]) => {
             crate::git_delivery::handle(&app, &scope, method, rest, &body).await

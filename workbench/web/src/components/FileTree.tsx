@@ -1,9 +1,9 @@
 import {useEffect,useRef,useState,type ReactNode} from 'react'
-import {ChevronRight,File,FileCode2,FileJson,FileText,List,Search,Workflow,Plus,Minus,Dot,TriangleAlert,X} from 'lucide-react'
+import {ChevronRight,File,FileCode2,FileJson,FileText,List,Search,Workflow,Plus,Minus,Dot,TriangleAlert,X,Presentation} from 'lucide-react'
 import {devApi,type DevScope} from '../lib/developer'
 import {ancestorPaths,changeKind,changeTree,type FileEntry,type GitEntry,type ChangeNode} from '../lib/file-tree'
 
-export function FileIcon({path}:{path:string}){const ext=path.split('.').pop()?.toLowerCase(),Icon=/^(yml|yaml)$/.test(ext||'')?Workflow:ext==='json'?FileJson:/^(py|ts|tsx|js|jsx|rs|go|java|sh|css|html)$/.test(ext||'')?FileCode2:/^(md|txt|tex|csv)$/.test(ext||'')?FileText:File;return <Icon size={17} className={`file-type-icon file-type-${ext||'plain'}`} aria-hidden/>}
+export function FileIcon({path}:{path:string}){const ext=path.split('.').pop()?.toLowerCase(),Icon=/^(yml|yaml)$/.test(ext||'')?Workflow:ext==='json'?FileJson:ext==='pptx'?Presentation:/^(py|ts|tsx|js|jsx|rs|go|java|sh|css|html)$/.test(ext||'')?FileCode2:/^(md|txt|tex|csv)$/.test(ext||'')?FileText:File;return <Icon size={17} className={`file-type-icon file-type-${ext||'plain'}`} aria-hidden/>}
 function Status({file,directory=false}:{file?:GitEntry;directory?:boolean}){const kind=changeKind(file);if(directory)return <span className="file-directory-dot"/>;if(!kind)return null;const Icon=kind==='added'?Plus:kind==='deleted'?Minus:kind==='conflict'?TriangleAlert:Dot;return <span className={`file-change-status file-change-${kind}`} title={{added:'新增',deleted:'已删除',modified:'已修改',conflict:'冲突'}[kind]}><Icon size={13}/></span>}
 type Props={scope:DevScope;visible:boolean;revision:number;entries:FileEntry[];limited?:boolean;selected:string|null;navigate?:{path:string;nonce:number}|null;onOpen:(path:string,pinned?:boolean,line?:number,column?:number)=>void;onFolder:(path:string)=>void;onReview:(path?:string)=>void;onError:(error:string)=>void;children?:ReactNode}
 export function FileTree({scope,visible,revision,entries,limited,selected,navigate,onOpen,onFolder,onReview,onError,children}:Props){

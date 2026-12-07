@@ -1,8 +1,5 @@
 #![cfg(target_os = "macos")]
 #![allow(clippy::unwrap_used)]
-#[allow(dead_code)]
-#[path = "../src/node_repl_sandbox.rs"]
-mod sandbox_policy;
 use anyhow::{Context, Result};
 use codex_workbench::{
     Workbench, node_repl,
@@ -11,6 +8,7 @@ use codex_workbench::{
     tools,
     types::RunRequest,
 };
+use codex_workbench_sandbox::node_repl as sandbox_policy;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{

@@ -1,6 +1,6 @@
 [package]
 name = "codex-workbench"
-version = "0.6.15"
+version = "0.6.16"
 edition.workspace = true
 license.workspace = true
 
@@ -17,11 +17,19 @@ required-features = ["bundled-js-host"]
 [features]
 default = ["app-server", "js-runtime"]
 js-runtime = ["dep:codex-code-mode", "dep:codex-code-mode-protocol"]
-bundled-js-host = ["js-runtime", "dep:codex-code-mode-host", "dep:codex-code-mode-runtime", "dep:v8"]
+bundled-js-host = ["js-runtime", "codex-workbench-sandbox/bundled-js-host", "dep:codex-code-mode-host", "dep:codex-code-mode-runtime", "dep:v8"]
 embedded = ["app-server"] # Compatibility alias for existing build commands.
 app-server = ["dep:codex-core", "dep:codex-core-api", "dep:codex-extension-api", "dep:codex-models-manager", "dep:codex-home", "dep:codex-arg0", "dep:codex-sandboxing", "dep:codex-memories-extension", "dep:codex-memories-write", "dep:codex-thread-store", "dep:codex-app-server", "dep:codex-app-server-protocol", "dep:codex-utils-cli", "dep:codex-websocket-auth"]
 
 [dependencies]
+codex-workbench-artifacts.workspace = true
+codex-workbench-config.workspace = true
+codex-workbench-error.workspace = true
+codex-workbench-events.workspace = true
+codex-workbench-receipts.workspace = true
+codex-workbench-sandbox.workspace = true
+codex-workbench-store.workspace = true
+codex-workbench-types.workspace = true
 yrs = { version = "=0.28.0", features = ["small-client"] }
 codex-code-mode = { workspace = true, optional = true }
 codex-code-mode-protocol = { workspace = true, optional = true }
@@ -43,6 +51,7 @@ codex-exec-server.workspace = true
 codex-http-client.workspace = true
 codex-plugin.workspace = true
 codex-rmcp-client.workspace = true
+codex-shell-command.workspace = true
 codex-skills.workspace = true
 codex-skills-extension.workspace = true
 codex-utils-absolute-path.workspace = true
@@ -59,10 +68,13 @@ serde_json.workspace = true
 semver.workspace = true
 psl = "=2.1.184"
 sha2.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tokio-tungstenite.workspace = true
 toml.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 tower-http = { version = "0.6", features = ["fs", "limit"] }
 url.workspace = true
 percent-encoding = "2"
@@ -72,9 +84,6 @@ regex.workspace = true
 zip.workspace = true
 flate2.workspace = true
 tar.workspace = true
-quick-xml.workspace = true
-ironcalc_base = "=0.9.1"
-pdf-extract = "0.12.1"
 scraper = "0.29.0"
 globset.workspace = true
 libc.workspace = true
@@ -101,7 +110,6 @@ codex-utils-cli = { workspace = true, optional = true }
 codex-websocket-auth = { workspace = true, optional = true }
 
 [dev-dependencies]
-tempfile.workspace = true
 tower = { version = "0.5", features = ["util"] }
 
 [lints]

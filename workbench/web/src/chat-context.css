@@ -1,6 +1,5 @@
 .workspace-header-tools{position:relative;z-index:2;flex-shrink:0}
 .workspace-header-tools>.icon-button{width:34px;height:34px;border-radius:11px}
-.workspace-header-divider{width:1px;height:20px;background:var(--line);margin:0 7px}
 .workspace-header .workspace-header-tools svg{color:inherit}
 .workspace-header .workspace-header-tools>.icon-button{color:var(--muted)}
 .workspace-header .workspace-header-tools>.icon-button:hover,.workspace-header .workspace-header-tools>.icon-button[aria-expanded=true]{color:var(--text)}

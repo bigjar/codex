@@ -1,9 +1,8 @@
 //! Owned native Node REPL, fenced by an OS sandbox and immutable root-run authority.
 //! Native objects persist between cells of one root run; never between root runs.
-#[path = "node_repl_sandbox.rs"]
-mod sandbox;
 use crate::{runtime::RunContext, tools, workspace::Scope};
 use anyhow::{Context, Result, ensure};
+use codex_workbench_sandbox::node_repl as sandbox;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},

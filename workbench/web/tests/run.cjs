@@ -19,7 +19,32 @@ const {once} = require('node:events')
     req.on('end', () => {
       const request = JSON.parse(body)
       if (request.stream) throw Error('Fixture only supports non-streaming chat')
+      const instruction=request.messages?.[0]
+      if(instruction?.role==='system'&&typeof instruction.content==='string'&&instruction.content.startsWith('根据当前对话预测用户最可能接着发送')){
+        const enoughForDraft=(request.max_tokens??request.max_completion_tokens)>128
+        res.setHeader('content-type','application/json')
+        res.end(JSON.stringify({id:'composer-prediction-fixture',choices:[{index:0,message:{role:'assistant',content:enoughForDraft?'再核对一下这轮验证结果。':null},finish_reason:enoughForDraft?'stop':'length'}],usage:{completion_tokens:enoughForDraft?140:128,completion_tokens_details:{reasoning_tokens:128}}}))
+        return
+      }
       const texts=(request.messages||[]).filter(m=>m.role==='user').map(m=>typeof m.content==='string'?m.content:JSON.stringify(m.content)),last=texts.at(-1)||'',label=texts.some(t=>t.includes('TASK_A'))?'A':texts.some(t=>t.includes('TASK_B'))?'B':null
+      if(last==='FILE_RECEIPT_AUDIT'){
+        const at=request.messages.findLastIndex(message=>message.role==='user')
+        const round=request.messages.slice(at+1).filter(message=>message.role==='tool').length
+        const calls=[
+          ['run_command',{command:'cp template.docx report.docx',timeout:10}],
+          ['run_command',{command:"printf 'BUNDLE_RENDER_FAILED\\n' >&2; exit 23",timeout:10}],
+          ['artifact_open',{path:'template.docx',delivery_check:{contains:['APPROVED_INPUT']}}],
+          ['artifact_open',{path:'report.docx',delivery_check:{contains:['VERIFIED_OUTPUT']}}],
+        ]
+        let message={role:'assistant',content:'已完成交付检查。'}
+        if(calls[round]){
+          const [tool,args]=calls[round],wrapped=request.tools.some(entry=>entry.function?.name==='wb_run_code')
+          message={role:'assistant',tool_calls:[{id:'receipt-'+round,type:'function',function:{name:wrapped?'wb_run_code':'wb_'+tool,arguments:JSON.stringify(wrapped?{code:`result = call_tool('${tool}', ${JSON.stringify(args)})`}:args)}}]}
+        }
+        res.setHeader('content-type','application/json')
+        res.end(JSON.stringify({id:'receipt-fixture',choices:[{index:0,message,finish_reason:message.tool_calls?'tool_calls':'stop'}],usage:{prompt_tokens:25,completion_tokens:12,total_tokens:37}}))
+        return
+      }
       if(last.startsWith('FILE_DELIVERY_AUDIT ')){
         const input=JSON.parse(last.slice('FILE_DELIVERY_AUDIT '.length)),at=request.messages.findLastIndex(m=>m.role==='user'),done=request.messages.slice(at+1).some(m=>m.role==='tool'),ptc=request.tools.some(t=>t.function?.name==='wb_run_code')
         const args={command:"cp seed.pptx 'AI 行业趋势.pptx' && cp seed.png '图片预览.png' && printf 'first\\nDELIVERY_SECOND_LINE\\n' > note.txt && rm removed.txt && touch verify.tmp && rm verify.tmp",timeout:10}
@@ -90,7 +115,7 @@ const {once} = require('node:events')
     const macChrome='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
     if(!env.CHROME_PATH && fs.existsSync(macChrome))env.CHROME_PATH=macChrome
     const tests=process.argv.slice(2)
-    for(const test of tests.length?tests:['thread-menu','spacing-alignment','theme-alignment','conversation-replay','conversation-fidelity','file-delivery','project-permissions','permissions','file-panel','terminal-appearance','header-context','ui-unification','dictation','local-memory','computer-history-ui','computer-history-host','history-fork-isolation','shell-lifecycle','shell-split','shell-regions','interactive-tasks','attachments','artifacts','artifact-viewer','artifact-rich-viewer','artifact-objects','artifact-groups','artifact-drafts','project-environments','local-completion','artifact-shared-session','pdf-assets','control-tools','mcp-elicitation','plugin-apps-hooks','plugin-lifecycle','plugin-async-hooks','plugin-async-mcp-hooks','plugin-model-hooks','plugin-async-model-hooks','plugin-native-events','plugin-packages','plugin-sources','native-plugin-recovery','mcp-network','mcp-devices','schedules','developer-panels','git-review-context','forge-platform','runtime-options','task-budget','run-details','run-failure-details','conversation-segments','browser-panel','browser-media','computer-panel','media','voice-flow','voice-realtime-browser','imagegen-tool','navigation','sidebar-layout','ux-alignment','remote-hosts','remote-bootstrap','remote-install','remote-handoff-stream','plugin-picker','integrations','skillhub','markdown','mermaid','project-menu','thread-actions','session-workflows','capability-lifecycle','model-capabilities','image-search']){
+    for(const test of tests.length?tests:['command-search','project-dialog','thread-menu','spacing-alignment','theme-alignment','conversation-replay','conversation-fidelity','file-delivery','delivery-checks','project-permissions','permissions','file-panel','terminal-appearance','header-context','ui-unification','dictation','local-memory','computer-history-ui','computer-history-host','history-fork-isolation','shell-lifecycle','shell-split','shell-regions','interactive-tasks','attachments','artifacts','artifact-viewer','artifact-rich-viewer','artifact-objects','artifact-groups','artifact-drafts','project-environments','local-completion','artifact-shared-session','pdf-assets','control-tools','mcp-elicitation','plugin-apps-hooks','plugin-lifecycle','plugin-async-hooks','plugin-async-mcp-hooks','plugin-model-hooks','plugin-async-model-hooks','plugin-native-events','plugin-packages','plugin-sources','native-plugin-recovery','mcp-network','mcp-devices','schedules','developer-panels','git-review-context','review-parity','forge-platform','runtime-options','task-budget','run-details','run-failure-details','conversation-segments','browser-panel','browser-media','computer-panel','media','voice-flow','voice-realtime-browser','imagegen-tool','navigation','sidebar-layout','ux-alignment','remote-hosts','remote-bootstrap','remote-install','remote-handoff-stream','plugin-picker','integrations','skillhub','markdown','mermaid','project-menu','thread-actions','session-workflows','capability-lifecycle','model-capabilities','image-search']){
       const child=spawn(process.execPath,[path.join(__dirname,test+'.cjs')],{env,stdio:'inherit'})
       const [code]=await once(child,'exit');if(code!==0)throw Error(test+' failed: '+code)
     }

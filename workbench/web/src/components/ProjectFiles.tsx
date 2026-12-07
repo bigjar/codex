@@ -7,22 +7,7 @@ export async function projectApi(path: string, init?: RequestInit) {
   if (!response.ok) throw new Error(value.detail || '项目操作失败')
   return value
 }
-export function OpenProject({onOpen, onClose}: {onOpen: (project: Project) => void; onClose: () => void}) {
-  const [path, setPath] = useState(''); const [error, setError] = useState(''); const [busy, setBusy] = useState(false)
-  const [additional,setAdditional]=useState(''),[reviewed,setReviewed]=useState(false)
-  async function open() {
-    setBusy(true); setError('')
-    try {const extra=additional.split('\n').map(s=>s.trim()).filter(Boolean);onOpen(await projectApi('', {method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({path,...(extra.length?{folders:[{path},...extra.map(path=>({path}))],reviewed}: {})})}))}
-    catch(e) {setError(String(e))} finally {setBusy(false)}
-  }
-  return <div className="project-overlay"><section role="dialog" aria-modal="true" aria-label="打开项目文件夹" className="project-dialog">
-    <h2>打开项目文件夹</h2><p>选择当前 Mac 上的文件夹，已有项目和普通文件夹均可。</p>
-    <label>文件夹绝对路径<input autoFocus value={path} placeholder="/Users/你的名字/code/project" onChange={e=>{setPath(e.target.value);setReviewed(false)}} onKeyDown={e=>{if(e.key==='Enter' && !busy && path.trim()) void open()}} /></label>
-    <button disabled={busy} onClick={async()=>{setBusy(true);setError('');try{if(window.workbenchDesktop){const selected=await window.workbenchDesktop.pickDirectory();if(selected){setPath(selected);setReviewed(false)}}else{const v=await projectApi('/pick',{method:'POST'});if(v.path){setPath(v.path);setReviewed(false)}}}catch(e){setError(String(e))}finally{setBusy(false)}}}>选择文件夹…</button>
-    <details><summary>添加更多目录</summary><label>附加目录（每行一个绝对路径）<textarea aria-label="附加项目目录" value={additional} onChange={event=>{setAdditional(event.target.value);setReviewed(false)}}/></label><p>主目录用于配置和 Git 工作树。附加目录可读写、检索，所有工作树共享这些附加目录。</p><label><input type="checkbox" checked={reviewed} onChange={event=>setReviewed(event.target.checked)}/>已核对以上目录并允许项目读取和修改</label></details>
-    {error ? <p role="alert">{error}</p> : null}<div className="project-actions"><button disabled={busy} onClick={onClose}>取消</button><button disabled={busy || !path.trim() || Boolean(additional.trim()&&!reviewed)} onClick={()=>void open()}>{busy?'处理中…':'打开项目'}</button></div>
-  </section></div>
-}
+export { OpenProject } from './OpenProject'
 export function ProjectFiles({project, threadId, onReference, disabled}: {project: Project; threadId: string | null; onReference: (path: string) => void; disabled: boolean}) {
   const [path, setPath] = useState('.'); const [data, setData] = useState<{entries?: {name:string;path:string;directory:boolean}[];content?:string;limited?:boolean;truncated?:boolean} | null>(null)
   const [error, setError] = useState('')

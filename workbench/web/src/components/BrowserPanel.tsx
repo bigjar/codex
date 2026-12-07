@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {ProjectUploadPicker} from './ProjectUploadPicker'
 import {BrowserExtensionConnection} from './BrowserExtensionConnection'
 import {ImageSearchPanel} from './ImageSearchPanel'
+import {rememberBrowserSite} from '../lib/browser-launcher'
 import { ArrowLeft, ArrowRight, Globe, Hand, LoaderCircle, Maximize2, Minimize2, RefreshCw, X } from 'lucide-react'
 
 type Download={id:string;name:string;status:'receiving'|'ready'|'failed';size?:number;error?:string}
@@ -37,7 +38,7 @@ export function BrowserPanel({threadId,workspaceId,running,onClose,onInputBusy,s
   useEffect(()=>{if((running || view.busy)&&!view.manual)setManual(false)},[running,view.busy,view.manual])
   useEffect(()=>{
     alive.current=true
-    let disposed=false, timer:number|undefined, after:number|undefined, request:AbortController|undefined, requestVersion=0,tabId:string|undefined
+    let disposed=false, timer:number|undefined, after:number|undefined, request:AbortController|undefined, requestVersion=0,tabId:string|undefined,lastSite:string|undefined
     const poll=async()=>{
       if(disposed || !visible || !threadId || document.visibilityState!=='visible')return
       const version=++requestVersion
@@ -49,6 +50,10 @@ export function BrowserPanel({threadId,workspaceId,running,onClose,onInputBusy,s
         if(!response.ok || !payload.ok)throw Error(payload.detail ?? payload.error ?? '无法读取浏览器画面')
         if(disposed || version!==requestVersion)return
         const next=payload.result as View
+        if(next.open&&next.url&&!next.external){
+          const site=JSON.stringify([next.url,next.title])
+          if(site!==lastSite){rememberBrowserSite(workspaceId,threadId,next.url,next.title);lastSite=site}
+        }
         if(tabId && next.tab_id!==tabId){after=undefined;setFrame(undefined);painted.current=undefined}
         setConnected(true);setView(next);tabId=next.tab_id
         if(next.open&&typeof next.manual==='boolean')setManual(next.manual)

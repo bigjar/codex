@@ -1,4 +1,4 @@
-export type FileReference = {path:string;line?:number;column?:number;runId?:string;download?:boolean}
+export type FileReference = {path:string;line?:number;column?:number;runId?:string;download?:boolean;verifiedSha256?:string}
 
 /** Parse syntax only. The host must resolve and authorize the resulting path. */
 export function fileReference(href:string):FileReference|null {

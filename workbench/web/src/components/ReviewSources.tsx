@@ -1,7 +1,7 @@
 import {useEffect,useState} from 'react'
 import {devApi,devBody,type DevScope} from '../lib/developer'
 import {GitForge} from './GitForge'
-export type ReviewSource={id:string;kind:'branch'|'commit'|'pr';provider?:'github'|'gitlab';number?:number;title:string;url?:string;root:string;base_sha:string;head_sha:string;base_ref:string;head_ref:string;fetched_at?:string;state?:string;body?:string;files:{path:string;limited?:boolean}[];hidden:number}
+export type ReviewSource={id:string;kind:'branch'|'commit'|'pr';provider?:'github'|'gitlab';number?:number;title:string;url?:string;root:string;base_sha:string;head_sha:string;base_ref:string;head_ref:string;generated_available?:boolean;fetched_at?:string;state?:string;body?:string;files:{path:string;limited?:boolean;additions?:number;deletions?:number;change_kind?:string;binary?:boolean;generated?:boolean}[];hidden:number}
 export function ReviewSources({scope,root,selected,onSelect,onError}: {scope:DevScope;root:string;selected:string;onSelect:(id:string)=>void;onError:(error:string)=>void}){
   const [sources,setSources]=useState<ReviewSource[]>([]),[refs,setRefs]=useState<{branches:string[];commits:{id:string;title:string}[]}>({branches:[],commits:[]})
   const [kind,setKind]=useState('branch'),[base,setBase]=useState(''),[head,setHead]=useState('HEAD'),[url,setUrl]=useState(''),[busy,setBusy]=useState(false)

@@ -10,11 +10,21 @@ const {waitProject}=require('./ui-navigation.cjs')
  try{
   const context=await browser.newContext({viewport:{width:1440,height:1000},permissions:['clipboard-read','clipboard-write']}),page=await context.newPage(),errors=[];page.on('pageerror',error=>errors.push(String(error)));page.setDefaultTimeout(20000)
   const shot=async name=>{if(process.env.THREAD_MENU_SCREENSHOTS){fs.mkdirSync(process.env.THREAD_MENU_SCREENSHOTS,{recursive:true});await page.screenshot({path:path.join(process.env.THREAD_MENU_SCREENSHOTS,name+'.png'),animations:'disabled'})}}
-  await page.goto(base,{waitUntil:'networkidle'});await page.getByRole('button',{name:'打开项目文件夹',exact:true}).click();await page.getByLabel('文件夹绝对路径').fill(root);await page.getByRole('dialog').getByRole('button',{name:'打开项目',exact:true}).click();await waitProject(page,path.basename(root))
+  await page.goto(base,{waitUntil:'networkidle'});await page.getByRole('button',{name:'打开项目文件夹',exact:true}).click();await require('./ui-navigation.cjs').addProjectFolder(page,root);await page.getByRole('dialog').getByRole('button',{name:'创建项目',exact:true}).click();await waitProject(page,path.basename(root))
   const source=(await api('runtime/projects')).projects.find(p=>p.path===root);assert.ok(source)
   for(const title of ['菜单目标 A','菜单目标 B']){await page.getByLabel('描述你想完成的任务').fill(title);await page.getByRole('button',{name:'发送任务',exact:true}).click();await page.locator('.result-text').getByText('固定模型：任务已处理。',{exact:true}).waitFor();await page.getByRole('button',{name:'停止任务',exact:true}).waitFor({state:'hidden'});if(title.endsWith('A'))await page.getByRole('button',{name:'新聊天',exact:true}).click()}
   const list=(await api('threads')).threads,a=list.find(t=>t.title==='菜单目标 A'),b=list.find(t=>t.title==='菜单目标 B');assert.ok(a&&b)
   const row=id=>page.locator('.thread-item[data-thread-id="'+id+'"] .thread-row').first()
+  const ordering=async()=> (await api('threads')).threads.map(t=>({id:t.id,updated_at:t.updated_at}))
+  const beforeOpen=await ordering()
+  const sourceRows=()=>page.locator('#project-threads-'+source.id+' .thread-item').evaluateAll(nodes=>nodes.map(n=>n.dataset.threadId))
+  const beforeRows=await sourceRows()
+  await row(a.id).click()
+  await page.locator('.workspace-thread-title').filter({hasText:'菜单目标 A'}).waitFor()
+  await row(b.id).click()
+  await page.locator('.workspace-thread-title').filter({hasText:'菜单目标 B'}).waitFor()
+  assert.deepEqual(await ordering(),beforeOpen,'opening and reading chats must not touch update timestamps or list order')
+  assert.deepEqual(await sourceRows(),beforeRows,'selection must not promote an older chat')
   const menu=()=>page.getByRole('menu',{name:'聊天操作',exact:true})
   const open=async id=>{await row(id).click({button:'right'});await menu().waitFor()}
   // Cold native inspection can exceed the menu's deadline. Opening must use
@@ -37,8 +47,10 @@ const {waitProject}=require('./ui-navigation.cjs')
   await open(a.id);await page.getByRole('menuitem',{name:'复制',exact:true}).hover();await page.getByRole('menuitem',{name:'复制深度链接',exact:true}).click();assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),'nexus://threads/'+a.id)
   await open(a.id);await page.getByRole('menuitem',{name:'复制',exact:true}).hover();await page.getByRole('menuitem',{name:'复制为 Markdown',exact:true}).click();await page.getByRole('status').filter({hasText:'已将对话复制为 Markdown'}).waitFor();assert.match(await page.evaluate(()=>navigator.clipboard.readText()),/菜单目标 A[\s\S]*固定模型：任务已处理/)
   // The action intent and revision belong to the opened menu. A stale click cannot toggle a newer state backwards.
+  const beforeReadMarks=await ordering()
   await open(a.id);const state=await api('threads/'+a.id+'/read-state');await api('threads/'+a.id+'/read-state',{operation:'unread',expected_revision:state.read_state.revision,operation_id:crypto.randomUUID()});await page.getByRole('menuitem',{name:'标记为未读',exact:true}).click();await page.getByRole('alert').filter({hasText:/冲突|版本/}).first().waitFor();assert.ok((await api('threads/'+a.id+'/read-state')).read_state.firstUnread)
   await open(a.id);await page.getByRole('menuitem',{name:'标记为已读',exact:true}).click();assert.equal((await api('threads/'+a.id+'/read-state')).read_state.firstUnread,null);await open(a.id);await page.getByRole('menuitem',{name:'标记为未读',exact:true}).click();await row(a.id).locator('.thread-unread-dot').waitFor();await page.reload({waitUntil:'networkidle'});await row(a.id).locator('.thread-unread-dot').waitFor();await row(a.id).click();await page.waitForFunction(id=>!document.querySelector('[data-thread-id="'+id+'"] .thread-unread-dot'),a.id)
+  assert.deepEqual(await ordering(),beforeReadMarks,'marking unread/read and opening a chat preserves its update timestamp')
   await row(b.id).click();await open(a.id);await page.getByRole('menuitem',{name:'分叉',exact:true}).hover();await page.getByRole('menuitem',{name:'创建聊天分支',exact:true}).click();await page.getByRole('dialog').getByRole('button',{name:'创建分支',exact:true}).click();await page.getByRole('dialog').waitFor({state:'hidden'});assert.ok((await api('threads')).threads.length>list.length)
   const fork=(await api('threads')).threads.find(t=>t.id!==a.id&&t.id!==b.id&&t.title.includes('重命名后的 A'));assert.ok(fork)
   await open(a.id);const popupPromise=page.waitForEvent('popup');await page.getByRole('menuitem',{name:'在新窗口中打开',exact:true}).click();const popup=await popupPromise;await popup.waitForURL(url=>url.searchParams.get('thread')===a.id);await popup.close()

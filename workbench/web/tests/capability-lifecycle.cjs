@@ -12,7 +12,7 @@ const {waitProject}=require('./ui-navigation.cjs')
  try{
   const p=await browser.newPage({viewport:{width:1280,height:900}}),errors=[],requests=[]
   p.on('pageerror',e=>errors.push(String(e)));p.on('request',r=>{if(r.method()==='POST'&&new URL(r.url()).pathname==='/api/runs/stream')requests.push(r.postDataJSON())})
-  await p.goto(process.env.TEST_BASE_URL,{waitUntil:'networkidle'});await p.getByRole('button',{name:'打开项目文件夹',exact:true}).click();await p.getByLabel('文件夹绝对路径').fill(root);await p.getByRole('dialog').getByRole('button',{name:'打开项目',exact:true}).click();await waitProject(p,path.basename(root))
+  await p.goto(process.env.TEST_BASE_URL,{waitUntil:'networkidle'});await p.getByRole('button',{name:'打开项目文件夹',exact:true}).click();await require('./ui-navigation.cjs').addProjectFolder(p,root);await p.getByRole('dialog').getByRole('button',{name:'创建项目',exact:true}).click();await waitProject(p,path.basename(root))
   await p.getByLabel('描述你想完成的任务').fill('生命周期原始记录');await p.getByRole('button',{name:'发送任务',exact:true}).click();await p.locator('.result-text').waitFor()
   const id=await p.evaluate(()=>localStorage.getItem('agent-thread')),initial=await api(`threads/${id}`),project=initial.thread.workspace_id
   const terminals=await api(`runtime/projects/${project}/dev/terminals?thread_id=${id}`)

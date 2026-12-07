@@ -12,7 +12,7 @@ const {chromium}=require('playwright');const assert=require('node:assert/strict'
   // ux-alignment and deliberately preserves pins from preceding fixture scopes.
   previousPreferences=await sidebar();await sidebar({...previousPreferences,sort:'updated_at'})
   const p=await b.newPage({viewport:{width:1280,height:900}});const errors=[];p.on('pageerror',e=>errors.push(String(e)))
-  await p.goto(process.env.TEST_BASE_URL,{waitUntil:'networkidle'});await p.getByRole('button',{name:'打开项目文件夹',exact:true}).click();await p.getByLabel('文件夹绝对路径').fill(root);await p.getByRole('dialog').getByRole('button',{name:'打开项目',exact:true}).click();const name=path.basename(root);await waitProject(p,name)
+  await p.goto(process.env.TEST_BASE_URL,{waitUntil:'networkidle'});await p.getByRole('button',{name:'打开项目文件夹',exact:true}).click();await require('./ui-navigation.cjs').addProjectFolder(p,root);await p.getByRole('dialog').getByRole('button',{name:'创建项目',exact:true}).click();const name=path.basename(root);await waitProject(p,name)
   for(const title of ['聊天操作 A','聊天操作 B']){
    await p.getByLabel('描述你想完成的任务').fill(title);await p.getByRole('button',{name:'发送任务',exact:true}).click();await p.locator('.result-text').getByText('固定模型：任务已处理。',{exact:true}).waitFor();await p.getByRole('button',{name:'新聊天',exact:true}).click()
   }

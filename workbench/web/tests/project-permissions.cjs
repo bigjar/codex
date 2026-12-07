@@ -14,8 +14,9 @@ const {useNativeTools}=require('./ui-navigation.cjs')
   await select();await page.getByRole('button',{name:'取消',exact:true}).click();await mode('请求批准').waitFor();await select()
   const saved=page.waitForResponse(r=>r.url().endsWith('/permissions')&&r.request().method()==='PATCH');await page.getByRole('button',{name:'批准并启用',exact:true}).click();return saved
  }
- const setRestricted=async label=>{await page.locator('.permission-trigger').click();const saved=page.waitForResponse(r=>r.url().endsWith('/permissions')&&r.request().method()==='PATCH');await page.getByRole('menuitemradio').filter({hasText:label}).click();return saved}
+ const setRestricted=async label=>{await page.locator('.permission-trigger').click();const saved=page.waitForResponse(r=>r.url().endsWith('/permissions')&&r.request().method()==='PATCH');void saved.catch(()=>{});await page.getByRole('menuitemradio').filter({hasText:label}).click();return saved}
  const preset=async id=>(await api('runtime/projects')).projects.find(p=>p.id===id).permission_preset
+ const selectProject=async name=>{const button=page.getByRole('button',{name:`在 ${name} 新建任务`,exact:true});if(!await button.count())await page.locator('.thread-list>section[aria-label="项目"]').getByRole('button',{name:'展开显示',exact:true}).click();await button.click()}
  try{
   await page.goto(base,{waitUntil:'networkidle'});await mode('请求批准').waitFor()
   const source=(await api('runtime/projects')).projects.find(p=>p.id==='default');assert.match(source.path,/codex-workbench-browser-/)
@@ -34,20 +35,20 @@ const {useNativeTools}=require('./ui-navigation.cjs')
   await page.reload({waitUntil:'networkidle'});await mode('完全访问').waitFor()
   // A fresh browser context has no local/sessionStorage authority to inherit.
   const cold=await browser.newContext(),coldPage=await cold.newPage();await coldPage.goto(base,{waitUntil:'networkidle'});await coldPage.getByRole('button',{name:'权限：完全访问',exact:true}).waitFor();await cold.close()
-  await page.getByRole('button',{name:'打开项目文件夹',exact:true}).click();await page.getByLabel('文件夹绝对路径').fill(root);await page.getByRole('dialog').getByRole('button',{name:'打开项目',exact:true}).click();await mode('请求批准').waitFor()
+  await page.getByRole('button',{name:'打开项目文件夹',exact:true}).click();await require('./ui-navigation.cjs').addProjectFolder(page,root);await page.getByRole('dialog').getByRole('button',{name:'创建项目',exact:true}).click();await mode('请求批准').waitFor()
   const second=(await api('runtime/projects')).projects.find(p=>p.path===fs.realpathSync(root));assert.deepEqual(second.permission_preset,auto)
   assert.ok((await setRestricted('只读')).ok());await mode('只读').waitFor();assert.deepEqual(await preset('default'),full);assert.deepEqual(await preset(second.id),readonly)
   await page.getByRole('button',{name:'新聊天',exact:true}).click();await mode('只读').waitFor();await page.reload({waitUntil:'networkidle'});await mode('只读').waitFor()
-  await page.getByRole('button',{name:`在 ${source.name} 新建任务`,exact:true}).click();await mode('完全访问').waitFor()
+  await selectProject(source.name);await mode('完全访问').waitFor()
   // Failed saves keep the current permission and durable default intact.
   const pattern='**/api/runtime/projects/default/permissions';await page.route(pattern,route=>route.fulfill({status:500,contentType:'application/json',body:JSON.stringify({detail:'fixture save failure'})}))
   assert.equal((await setRestricted('只读')).status(),500);await page.getByText(/项目权限保存失败/).waitFor();await mode('完全访问').waitFor();assert.deepEqual(await preset('default'),full);await page.unroute(pattern)
   let releaseSave,notifyHeld,finishSave;const held=new Promise(resolve=>{releaseSave=resolve}),reached=new Promise(resolve=>{notifyHeld=resolve}),saveFinished=new Promise(resolve=>{finishSave=resolve})
   await page.route(pattern,async route=>{const response=await route.fetch();notifyHeld();await held;await route.fulfill({response});finishSave()})
   const delayed=setRestricted('请求批准');await reached
-  await page.getByRole('button',{name:`在 ${second.name} 新建任务`,exact:true}).click();await mode('只读').waitFor();releaseSave();assert.ok((await delayed).ok());await saveFinished;await page.unroute(pattern);await mode('只读').waitFor();assert.deepEqual(await preset(second.id),readonly)
-  await page.getByRole('button',{name:`在 ${source.name} 新建任务`,exact:true}).click();await mode('请求批准').waitFor();await page.reload({waitUntil:'networkidle'});await mode('请求批准').waitFor()
-  await page.getByRole('button',{name:`在 ${second.name} 新建任务`,exact:true}).click();await mode('只读').waitFor();assert.ok((await setRestricted('请求批准')).ok())
+  await selectProject(second.name);await mode('只读').waitFor();releaseSave();assert.ok((await delayed).ok());await saveFinished;await page.unroute(pattern);await mode('只读').waitFor();assert.deepEqual(await preset(second.id),readonly)
+  await selectProject(source.name);await mode('请求批准').waitFor();await page.reload({waitUntil:'networkidle'});await mode('请求批准').waitFor()
+  await selectProject(second.name);await mode('只读').waitFor();assert.ok((await setRestricted('请求批准')).ok())
   await api('runtime/projects/'+second.id,undefined,'DELETE');await api('runtime/projects/default',{pinned:!!source.pinned},'PATCH');assert.deepEqual(errors,[])
   console.log('PASS: project permission confirmation, new-chat actual full-access execution, reload/fresh browser restoration, project isolation, readonly/downgrade persistence and failed upgrade/downgrade/late-save isolation')
  }finally{await browser.close();fs.rmSync(temp,{recursive:true,force:true})}

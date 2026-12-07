@@ -1,5 +1,5 @@
 //! Host path/byte policy around the official in-process filesystem executor.
-use crate::{runtime::RunContext, types::Permission};
+use crate::{runtime::RunContext, types::Permission, workspace::TEXT_LIMIT};
 use anyhow::{Result, ensure};
 use codex_exec_server::{CreateDirectoryOptions, GetMetadataOptions, LOCAL_FS, RemoveOptions};
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -9,8 +9,6 @@ use std::{
     io,
     path::{Path, PathBuf},
 };
-
-const MAX_BYTES: usize = 240_000;
 
 pub(crate) struct Files<'a>(&'a RunContext);
 
@@ -39,7 +37,7 @@ impl<'a> Files<'a> {
     }
 
     pub async fn read(&self, path: &Path) -> Result<Vec<u8>> {
-        self.read_limit(path, MAX_BYTES).await
+        self.read_limit(path, TEXT_LIMIT).await
     }
 
     pub async fn read_artifact(&self, path: &Path) -> Result<Vec<u8>> {
@@ -149,7 +147,7 @@ impl<'a> Files<'a> {
     // Retain the host fsync/permissions/rename commit and recovery semantics;
     // ordinary write_file or copy+remove would weaken those contracts.
     pub fn replace(&self, path: &Path, bytes: &[u8]) -> Result<()> {
-        ensure!(bytes.len() <= MAX_BYTES, "文件超过240000字节");
+        ensure!(bytes.len() <= TEXT_LIMIT, "文件超过 {TEXT_LIMIT} 字节");
         crate::config::atomic_write(&self.checked(path, true)?, bytes, false)
     }
 

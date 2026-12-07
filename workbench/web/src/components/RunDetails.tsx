@@ -16,11 +16,12 @@ export function durationLabel(milliseconds: number) {
   if(milliseconds>0&&milliseconds<1000)return '不到 1 秒'
   return `${hours?`${hours} 小时 `:''}${minutes?`${minutes} 分钟 `:''}${remainder} 秒`
 }
-export function RunDetails({elapsedMs,trace,events=[],running=false,startedAt,children,hasFinalAnswer=false,interrupted=false,disclosureKey,presentation='chat'}: {elapsedMs?: number; trace?: RunTraceData; events?:RunEvent[]; running?:boolean; startedAt?:number|null;children?:ReactNode;hasFinalAnswer?:boolean;interrupted?:boolean;disclosureKey?:string;presentation?:'chat'|'activity'}) {
+export function RunDetails({elapsedMs,trace,events=[],running=false,startedAt,children,hasFinalAnswer=false,answerStartedAtMs,interrupted=false,disclosureKey,presentation='chat'}: {elapsedMs?: number; trace?: RunTraceData; events?:RunEvent[]; running?:boolean; startedAt?:number|null;children?:ReactNode;hasFinalAnswer?:boolean;answerStartedAtMs?:number;interrupted?:boolean;disclosureKey?:string;presentation?:'chat'|'activity'}) {
   const [now,setNow]=useState(Date.now)
   const [choice,setChoice]=useState<boolean|undefined>(()=>disclosureKey?disclosureChoices.get(disclosureKey):undefined)
   const [diagnostics,setDiagnostics]=useState(false)
-  useEffect(()=>{setNow(Date.now());if(!running)return;const timer=window.setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(timer)},[running,startedAt])
+  const working=running&&(presentation==='activity'||!hasFinalAnswer)
+  useEffect(()=>{if(!working)return;setNow(Date.now());const timer=window.setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(timer)},[working,startedAt])
   const source=trace?.events ?? events
   const hasChildren=children!==undefined
   // The children include our legacy metadata/empty-state fallback. Retain it
@@ -35,12 +36,14 @@ export function RunDetails({elapsedMs,trace,events=[],running=false,startedAt,ch
     return eventRows(diagnosticEvents,'details',0)
   },[source,expanded,diagnostics,hasChildren])
   const eventTime=source.reduce((max,event)=>Math.max(max,event.at_ms ?? 0),0)
-  const elapsed=running&&startedAt ? Math.max(eventTime,now-startedAt) : elapsedMs ?? (eventTime || (startedAt?Math.max(0,now-startedAt):undefined))
+  const workTime=presentation==='chat'&&hasFinalAnswer&&!interrupted?answerStartedAtMs:undefined
+  const elapsed=workTime ?? (working&&startedAt!=null ? Math.max(eventTime,now-startedAt) : elapsedMs ?? (eventTime || (startedAt!=null?Math.max(0,now-startedAt):undefined)))
   const legacy=trace&&!trace.events
   return <details className="run-details" data-collapsible={policy.shouldAllowCollapse} open={expanded} onToggle={event=>{const open=event.currentTarget.open;if(open!==expanded){if(!policy.shouldAllowCollapse){event.currentTarget.open=expanded;return}setChoice(open);if(disclosureKey){disclosureChoices.delete(disclosureKey);disclosureChoices.set(disclosureKey,open);if(disclosureChoices.size>200)disclosureChoices.delete(disclosureChoices.keys().next().value!)}}}}>
-    <summary hidden={!policy.shouldAllowCollapse} onClick={event=>{if(!policy.shouldAllowCollapse)event.preventDefault();else preserveTimelineAnchor(event.currentTarget,event.nativeEvent)}}><span>{running?'运行中 · 已用时': '用时'} {elapsed===undefined?'未记录':durationLabel(elapsed)}</span><ChevronRight size={14}/></summary>
+    <summary hidden={!policy.shouldAllowCollapse} onClick={event=>{if(!policy.shouldAllowCollapse)event.preventDefault();else preserveTimelineAnchor(event.currentTarget,event.nativeEvent)}}><span>{working?'运行中 · 已用时': '用时'} {elapsed===undefined?'未记录':durationLabel(elapsed)}</span><ChevronRight size={14}/></summary>
     <div className="run-details-body" role="region" aria-label="本轮运行详情">
       {expanded?children:null}
+      {working&&presentation==='chat'?<div className="conversation-work-time" role="timer">{elapsed!==undefined&&elapsed>=1000?`已处理 ${durationLabel(elapsed)}`:'处理中'}</div>:null}
       {expanded&&source.length?<details className="run-diagnostics" onToggle={event=>setDiagnostics(event.currentTarget.open)}><summary>运行诊断<ChevronRight size={13}/></summary>{rows.map(row=>row.label==='助手'?<div className="run-detail-note" key={row.id}><MarkdownMessage content={row.text}/></div>:<details className={`run-detail-step ${row.error?'run-detail-step--error':''}`} key={row.id}>
         <summary>{row.label==='工具'?<Terminal size={15}/>:<CircleDot size={15}/>}<span>{row.label==='工具'?`调用工具 · ${row.text.split('  ')[0]}`:row.text}</span>{row.duration!==undefined?<small>{durationLabel(row.duration)}</small>:null}<ChevronRight size={13}/></summary>
         <pre>{row.detail}</pre>

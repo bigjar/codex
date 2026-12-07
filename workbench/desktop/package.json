@@ -1,7 +1,7 @@
 {
   "name": "nexus-workbench-desktop",
   "productName": "NEXUS Workbench",
-  "version": "0.6.15",
+  "version": "0.6.16",
   "description": "Desktop workbench with a local Codex app-server",
   "author": "Workbench contributors",
   "license": "Apache-2.0",
@@ -9,7 +9,7 @@
   "main": "src/main.cjs",
   "scripts": {
     "start": "electron .",
-    "test": "node --test tests/unit.test.cjs tests/package-retention.test.cjs tests/notifications.test.cjs tests/updates.test.cjs tests/remote-windows.test.cjs tests/shortcuts.test.cjs tests/mcp-device-grants.test.cjs tests/companion.test.cjs tests/voice-owner.test.cjs tests/external-editors.test.cjs tests/thread-menu.test.cjs tests/thread-workspace.test.cjs && node tests/mcp-devices-electron.cjs && node tests/voice-lease-electron.cjs && node tests/companion-electron.cjs && node tests/nested-remotes-electron.cjs && node tests/editors-electron.cjs && node tests/thread-menu-electron.cjs && node tests/electron.cjs",
+    "test": "node --test tests/unit.test.cjs tests/package-retention.test.cjs tests/notifications.test.cjs tests/events-stream.test.cjs tests/updates.test.cjs tests/remote-windows.test.cjs tests/shortcuts.test.cjs tests/mcp-device-grants.test.cjs tests/companion.test.cjs tests/voice-owner.test.cjs tests/external-editors.test.cjs tests/thread-menu.test.cjs tests/thread-workspace.test.cjs && node tests/mcp-devices-electron.cjs && node tests/voice-lease-electron.cjs && node tests/companion-electron.cjs && node tests/nested-remotes-electron.cjs && node tests/editors-electron.cjs && node tests/thread-menu-electron.cjs && node tests/electron.cjs",
     "package": "node scripts/package.cjs"
   },
   "engines": {

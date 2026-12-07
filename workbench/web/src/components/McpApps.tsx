@@ -1,4 +1,5 @@
 import {useEffect,useMemo,useRef,useState} from 'react'
+import { subscribeSharedGlobalEvents } from '../lib/global-events'
 import './McpApps.css'
 import {version as workbenchVersion} from '../../package.json'
 import {useMcpDeviceView,deviceFeatures} from './McpDeviceView'
@@ -69,7 +70,7 @@ export function McpAppsPanel({projectId,threadId,onRun,visible=true}:{projectId:
  const scope={project_id:projectId,thread_id:threadId||''},generation=useRef(0)
  const refresh=async()=>{if(!threadId||!visibleRef.current)return;const owner=generation.current;const result=await api('',scope);if(owner!==generation.current||!visibleRef.current)return;const previous=latest.current;latest.current=result.apps[0]?.id||'';setItems(result.apps);setSelected(id=>result.apps.some((a:App)=>a.id===id)&&(!previous||id!==previous||previous===latest.current)?id:latest.current)}
  useEffect(()=>{generation.current++;setItems([]);setError('');latest.current='';adopted.current.clear()},[projectId,threadId])
- useEffect(()=>{if(!threadId||!visible)return;let live=true;void refresh().catch(e=>{if(live)setError(String(e))});const timer=setInterval(()=>void refresh().catch(e=>{if(live)setError(String(e))}),750);return()=>{live=false;generation.current++;clearInterval(timer)}},[projectId,threadId,visible])
+ useEffect(()=>{if(!threadId||!visible)return;let live=true;const reload=()=>void refresh().catch(e=>{if(live)setError(String(e))});reload();const unsubscribe=subscribeSharedGlobalEvents({onEvent(event){if(event.kind==='runs_changed'||event.kind==='attention_changed'||event.kind==='integrations_changed'||event.kind==='resync_required')reload()}});const timer=setInterval(reload,5000);return()=>{live=false;generation.current++;unsubscribe();clearInterval(timer)}},[projectId,threadId,visible])
  useEffect(()=>{if(selected)sessionStorage.setItem(selectionKey,selected)},[selected,selectionKey])
  const item=items.find(i=>i.id===selected)
  const [deviceChoices,setDeviceChoices]=useState<string[]>([]),[deviceReviewed,setDeviceReviewed]=useState(false),[devicePaused,setDevicePaused]=useState(false)

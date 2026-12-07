@@ -9,7 +9,7 @@ const {chromium}=require('playwright'),assert=require('node:assert/strict'),fs=r
  const browser=await chromium.launch({headless:true,...(process.env.CHROME_PATH?{executablePath:process.env.CHROME_PATH}:{})})
  try{
   const page=await browser.newPage({viewport:{width:1440,height:1000}}),errors=[];page.setDefaultTimeout(20000);page.on('pageerror',e=>errors.push(String(e)))
-  await page.goto(base,{waitUntil:'networkidle'});await page.getByRole('button',{name:'打开项目文件夹',exact:true}).click();await page.getByLabel('文件夹绝对路径').fill(root);await page.getByRole('dialog').getByRole('button',{name:'打开项目',exact:true}).click();await waitProject(page,path.basename(root))
+  await page.goto(base,{waitUntil:'networkidle'});await page.getByRole('button',{name:'打开项目文件夹',exact:true}).click();await require('./ui-navigation.cjs').addProjectFolder(page,root);await page.getByRole('dialog').getByRole('button',{name:'创建项目',exact:true}).click();await waitProject(page,path.basename(root))
   const composer=page.locator('.composer'),chips=composer.locator('.attachment-chip')
   const png=Buffer.from(await page.evaluate(()=>{const c=document.createElement('canvas');c.width=320;c.height=180;const ctx=c.getContext('2d');ctx.fillStyle='#2563eb';ctx.fillRect(0,0,320,180);ctx.fillStyle='white';ctx.font='24px sans-serif';ctx.fillText('Attachment preview',30,95);return c.toDataURL('image/png').split(',')[1]}),'base64')
   await composer.getByRole('button',{name:'添加内容',exact:true}).click();await composer.getByRole('button',{name:'选择项目附件',exact:true}).click();const picker=page.getByRole('dialog',{name:'选择项目附件'});await picker.getByLabel('context.txt',{exact:true}).check();await picker.getByRole('button',{name:'添加所选附件',exact:true}).click();await picker.waitFor({state:'hidden'})

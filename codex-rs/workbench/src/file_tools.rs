@@ -7,6 +7,8 @@ use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+const TEXT_WINDOW_BYTES: usize = 240_000;
+
 fn display_path(ctx: &RunContext, path: &std::path::Path) -> Result<String> {
     project_roots::display(&ctx.app, &ctx.request.workspace_id, &ctx.root, path).or_else(|error| {
         if ctx.request.permission_mode == Permission::FullAccess
@@ -76,17 +78,14 @@ pub(crate) async fn execute(ctx: Arc<RunContext>, name: &str, args: Value) -> Re
         "read_file" => {
             let p = path("path")?;
             let bytes = files.read(&p).await?;
-            ensure!(bytes.len() <= 240_000, "文件过大，请分段读取");
-            let content = String::from_utf8(bytes.clone())?;
+            let content = std::str::from_utf8(&bytes)?;
             let version = crate::types::sha(&bytes);
-            ctx.observed
-                .lock()
-                .await
-                .insert(ctx.observed_key(&p), version.clone());
             let start = args["start_line"].as_u64().unwrap_or(1).max(1) as usize;
-            let end = (args["end_line"].as_u64().unwrap_or(240) as usize)
-                .max(start)
-                .min(start + 399);
+            let end = args["end_line"]
+                .as_u64()
+                .map(|v| v as usize)
+                .unwrap_or_else(|| start.saturating_add(239))
+                .clamp(start, start.saturating_add(399));
             let lines = content.split_inclusive('\n').collect::<Vec<_>>();
             let selected = lines
                 .iter()
@@ -94,6 +93,14 @@ pub(crate) async fn execute(ctx: Arc<RunContext>, name: &str, args: Value) -> Re
                 .take(end - start + 1)
                 .copied()
                 .collect::<String>();
+            ensure!(
+                selected.len() <= TEXT_WINDOW_BYTES,
+                "所选行超过 {TEXT_WINDOW_BYTES} 字节，请缩小行范围或用 grep 定位"
+            );
+            ctx.observed
+                .lock()
+                .await
+                .insert(ctx.observed_key(&p), version.clone());
             let mut rules = Vec::new();
             let mut folder = p.parent();
             while let Some(dir) = folder.filter(|d| d.starts_with(&ctx.root)) {
@@ -222,7 +229,7 @@ pub(crate) async fn execute(ctx: Arc<RunContext>, name: &str, args: Value) -> Re
                 {
                     continue;
                 }
-                if e.metadata()?.len() > 240_000 {
+                if e.metadata()?.len() > crate::workspace::TEXT_LIMIT as u64 {
                     continue;
                 }
                 if file_glob
@@ -265,6 +272,10 @@ pub(crate) async fn execute(ctx: Arc<RunContext>, name: &str, args: Value) -> Re
             let new_text = args["new_text"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("缺少 new_text"))?;
+            ensure!(
+                old_text.len() <= TEXT_WINDOW_BYTES && new_text.len() <= TEXT_WINDOW_BYTES,
+                "单次替换片段超过 {TEXT_WINDOW_BYTES} 字节，请拆分修改"
+            );
             let output = if old.is_none() {
                 ensure!(old_text.is_empty(), "新文件 old_text 必须为空");
                 new_text.to_string()
@@ -279,7 +290,10 @@ pub(crate) async fn execute(ctx: Arc<RunContext>, name: &str, args: Value) -> Re
                 );
                 current.replacen(old_text, new_text, 1)
             };
-            ensure!(output.len() <= 240_000, "文件过大");
+            ensure!(
+                output.len() <= crate::workspace::TEXT_LIMIT,
+                "修改后的文件超过 1 MB"
+            );
             let edit = crate::types::id("edit");
             let after = crate::types::sha(output.as_bytes());
             ctx.app.store.put("edit",&edit,json!({"id":edit,"thread_id":ctx.request.thread_id,"run_id":ctx.rid,"path":p,"before":old.as_ref().map(|v|String::from_utf8_lossy(v).into_owned()),"after_hash":after,"status":"prepared"}))?;
@@ -318,15 +332,16 @@ pub(crate) async fn execute(ctx: Arc<RunContext>, name: &str, args: Value) -> Re
             }
             let p = project_roots::tool_path(&ctx, edit["path"].as_str().unwrap_or(""))?;
             ensure!(edit["status"] != "restored", "修改已恢复");
-            if edit["kind"] == "browser_download" {
+            if edit["kind"] == "browser_download" || edit["kind"] == "presentation_created" {
+                ensure!(edit["status"] == "finished", "新文件回执尚未完成");
                 ensure!(
                     edit["project_id"] == ctx.request.workspace_id
                         && edit["root"] == json!(ctx.root),
-                    "下载回执不属于当前工作目录"
+                    "文件回执不属于当前工作目录"
                 );
                 ensure!(
                     crate::types::sha(&files.read_artifact(&p).await?) == edit["after_hash"],
-                    "下载文件已有后续修改，拒绝删除"
+                    "文件已有后续修改，拒绝删除"
                 );
                 files.remove(&p).await?;
                 edit["status"] = json!("restored");
