@@ -2,8 +2,16 @@
    analysis/navigation-layout-20261015/reference-{navigation,layout,native}/spec.md.
    340 total left panel = 52 rail + 288 contextual, with a separate 44 titlebar. */
 :root{--navigation-titlebar-height:44px;--navigation-rail-width:52px}
-.app-shell{position:relative;padding-top:var(--navigation-titlebar-height);padding-right:4px;padding-bottom:4px;box-sizing:border-box}
-.window-titlebar-drag{position:absolute;inset:0 0 auto;height:44px;z-index:0;-webkit-app-region:drag}
+:root{--content-titlebar-background:color-mix(in srgb,var(--bg) 84%,#70b2e8)}
+:root[data-theme=light]{--content-titlebar-background:color-mix(in srgb,var(--bg) 96%,var(--text))}
+.app-shell{--window-nav-start:6px;--window-nav-width:96px;--window-nav-inset:max(8px,calc(var(--window-nav-start) + var(--window-nav-width) + 8px - var(--navigation-rail-width)));position:relative;padding-top:var(--navigation-titlebar-height);padding-right:4px;padding-bottom:4px;box-sizing:border-box}
+:root[data-desktop-platform=darwin] .app-shell{--window-nav-start:88px}
+.window-titlebar-drag{position:absolute;inset:0 0 auto;height:var(--navigation-titlebar-height);box-sizing:border-box;z-index:0;background:var(--content-titlebar-background);border-bottom:1px solid var(--line);-webkit-app-region:drag}
+.window-navigation{position:absolute;top:0;left:var(--window-nav-start);height:var(--navigation-titlebar-height);display:flex;align-items:center;gap:6px;z-index:4;-webkit-app-region:no-drag}
+.window-navigation button{-webkit-app-region:no-drag}
+.window-navigation>.icon-button,.workspace-header .workspace-header-tools>.icon-button{width:28px;height:28px;border-radius:8px;color:var(--muted)}
+.window-navigation>.icon-button:disabled{opacity:.42;cursor:default}
+.window-navigation>.icon-button:not(:disabled):hover,.workspace-header .workspace-header-tools>.icon-button:hover,.workspace-header .workspace-header-tools>.icon-button[aria-expanded=true]{background:color-mix(in srgb,var(--text) 9%,transparent);color:var(--text)}
 .app-shell:before{content:'';position:absolute;inset:44px 4px 4px 52px;border-radius:12px;background:var(--sidebar);pointer-events:none}
 .navigation-rail{position:relative;width:52px;flex-basis:52px;padding:8px 8px 4px;gap:8px;box-sizing:border-box;border:0;background:transparent;flex-direction:column}
 .navigation-rail-destinations{display:flex;flex:1;min-height:0;flex-direction:column;gap:8px;overflow-y:auto;scrollbar-width:none}
@@ -28,16 +36,16 @@
 .customize-navigation button:hover,.customize-navigation button[aria-current=page]{background:#ffffff14}
 .workspace{position:relative;min-width:0;background:transparent;z-index:1;overflow:visible}
 .workspace-surface{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0;border-radius:12px;background:var(--bg);overflow:hidden}
-.workspace-header{position:absolute;left:0;right:0;top:-44px;height:44px;min-height:44px;padding:0 8px 0 16px;border:0;box-sizing:border-box;-webkit-app-region:drag;user-select:none}
+.workspace-header{position:absolute;left:0;right:0;top:calc(-1 * var(--navigation-titlebar-height));height:var(--navigation-titlebar-height);min-height:var(--navigation-titlebar-height);padding:0 8px;border:0;box-sizing:border-box;user-select:none}
+.app-shell--project-sidebar .workspace-header::before{content:'';position:absolute;inset-inline-start:0;top:14px;height:16px;width:1px;background:var(--line);pointer-events:none}
+.app-shell:not(.app-shell--project-sidebar) .workspace-header{padding-inline-start:var(--window-nav-inset)}
 .workspace-header button,.workspace-header button *,.workspace-header input{-webkit-app-region:no-drag}
 .workspace-header-tools{-webkit-app-region:no-drag}
-.workspace-header-identity{gap:4px;min-width:0}
+.workspace-header .workspace-header-identity{gap:8px;min-width:0}
 .workspace-header-identity .workspace-thread-title{display:block;max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;font-weight:500}
-.workspace-project-icon{flex:none;display:grid;place-items:center;width:24px;height:24px;color:var(--muted)}
-.workspace-sidebar-toggle{position:fixed;top:7px;left:6px;width:30px;height:30px}
-:root[data-desktop-platform=darwin] .workspace-sidebar-toggle{left:98px}
-:root[data-desktop-platform=darwin] .app-shell:not(:has(.sidebar)) .workspace-header-identity{padding-left:74px}
-.workspace-header>div:last-child{min-width:0;gap:4px}
+.workspace-header .workspace-project-context{flex:none;display:grid;place-items:center;width:28px;height:28px;padding:0;color:var(--text)}
+.workspace-header .workspace-header-tools{min-width:0;gap:6px}
+.workspace-header .workspace-header-tools>.chat-context-trigger svg{width:16px;height:16px}
 .workspace-header .model-status{max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .workspace-body{overflow:hidden}
 /* Preserved local Chat/Trace extension; the original tool row is removed. */
@@ -46,7 +54,6 @@
 .conversation-content{padding-top:32px}
 @media(max-width:820px){
  .sidebar{position:relative;left:auto;top:auto;bottom:auto;max-width:none;box-shadow:none}
- .workspace-header{padding-left:16px}
  .workspace-header .model-status{display:none}
 }
 @media(max-width:560px){
@@ -55,3 +62,25 @@
 }
 
 .schedule-editor{position:fixed;inset:0;z-index:120;background:#0009;display:grid;place-items:center;padding:16px}.schedule-editor form{background:var(--bg-secondary,#252525);border:1px solid #555;border-radius:12px;padding:24px;width:min(560px,100%);max-height:90vh;overflow:auto}.schedule-editor label{display:block;margin:12px 0}.schedule-editor input:not([type=checkbox]),.schedule-editor select,.schedule-editor textarea{display:block;width:100%;box-sizing:border-box;padding:8px;background:#1c1c1c;color:inherit;border:1px solid #555;border-radius:6px}.schedule-editor-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.schedule-notices article{padding:12px;border:1px solid #665d39;border-radius:8px;margin:12px 0}.schedule-notices p,.scheduled-task details p{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto}.schedule-notice-badge{position:absolute;background:#b95c29;color:white;font-size:10px;border-radius:8px;padding:0 3px;margin-left:18px;margin-top:-20px}
+
+/* The conversation and content tabs share the titlebar in split view. */
+.workspace--joined-chrome>.workspace-surface{
+ margin-top:calc(-1 * var(--navigation-titlebar-height));
+ border-top-left-radius:0;border-top-right-radius:0;
+}
+.workspace--joined-chrome>.workspace-header{
+ right:var(--content-chrome-width);z-index:3;
+ border-bottom:1px solid var(--line);
+ background:var(--content-titlebar-background);
+}
+.workspace--joined-chrome.workspace--chrome-left>.workspace-header{
+ right:0;left:var(--content-chrome-width);
+}
+.app-shell .workspace--joined-chrome.workspace--chrome-left>.workspace-header{padding-inline-start:8px}
+.workspace--joined-chrome.workspace--chrome-left>.workspace-header::before{display:none}
+.app-shell:not(.app-shell--project-sidebar) .workspace--chrome-left .shell-pane--content>.shell-tab-strip{padding-inline-start:var(--window-nav-inset)}
+.workspace--joined-chrome .shell-workspace>.shell-main-surface{padding-top:var(--navigation-titlebar-height)}
+/* Keep the native titlebar drag region off the tab activators and controls. */
+.workspace--joined-chrome .shell-pane--content :is(.shell-tabs,.shell-tab,.shell-tab button,.shell-action),
+.workspace--joined-chrome .shell-pane--content>.shell-width-handle{-webkit-app-region:no-drag}
+.workspace-header .workspace-content-toggle[hidden]{display:none}

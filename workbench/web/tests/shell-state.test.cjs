@@ -6,6 +6,24 @@ const route=kind=>({id:kind,kind})
 const envelope=overrides=>({version:1,routes:[],content:{ids:[],active:null,open:false},bottom:{ids:[],active:null,open:false},side:'right',full:false,focus:'main',...overrides})
 const snapshot=value=>JSON.parse(JSON.stringify(value))
 
+test('new tabs restore independently and opening a tool preserves its split position',async()=>{
+ const {emptyShell,openRoute,splitContent,restoreShell,openFromNewTab,contentAreas,contentFocus}=await api
+ const first={id:'new-tab:first',kind:'new-tab'},second={id:'new-tab:second',kind:'new-tab'}
+ let state=openRoute(openRoute(emptyShell(),first),second)
+ state=splitContent(state,first.id)
+ state=restoreShell(JSON.stringify({...state,content:{...state.content,open:false}}))
+ assert.equal(state.content.open,false)
+ assert.deepEqual(contentAreas(state),[second.id,first.id])
+ assert.equal(contentFocus(state),first.id)
+ state=openFromNewTab(state,'editor',first.id)
+ assert.equal(state.content.open,true)
+ assert.deepEqual(contentAreas(state),[second.id,'editor'])
+ assert.equal(contentFocus(state),'editor')
+ assert.deepEqual(state.content.ids,['editor',second.id])
+ state=openFromNewTab(state,'editor',second.id)
+ assert.deepEqual(contentAreas(state),['editor'])
+})
+
 test('corrupt or unsupported persisted envelopes restore an empty shell',async()=>{
  const {restoreShell,emptyShell}=await api
  for(const raw of [null,'','{','null','[]','false','1','"bad"','{}','{"version":2,"routes":[]}','{"version":1,"routes":{}}'])assert.deepEqual(restoreShell(raw),emptyShell(),String(raw))

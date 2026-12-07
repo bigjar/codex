@@ -64,17 +64,48 @@
 .shell-pane .shell-action{width:30px;height:30px;color:#a8b3bc;background:transparent}
 .shell-pane .shell-action>svg{width:20px;height:20px;stroke-width:1.6}
 .shell-tab-spacer{flex:1;min-width:0}
-.shell-pane--content .shell-tab{flex:0 1 220px;width:220px;min-width:120px;max-width:260px}
 .workspace-main--terminal-full>.shell-workspace{display:none}
 .workspace-main--terminal-full>.shell-pane--bottom{flex:1;height:auto!important}
 .shell-pane .terminal-content{background:#181818}
 .shell-pane .terminal-screen{padding:10px 16px 8px;letter-spacing:normal;font-kerning:none}
-:root[data-theme=light] .shell-pane>.shell-tab-strip{background:#eceff2;border-color:#0000000b}
-:root[data-theme=light] .shell-pane .shell-tab--active:before{background:#fff9;border-color:#00000015}
-:root[data-theme=light] .shell-pane .shell-tab>button[role=tab],:root[data-theme=light] .shell-pane .shell-action,:root[data-theme=light] .shell-pane .shell-tab>.shell-tab-close{color:#64717a}
-:root[data-theme=light] .shell-pane .shell-tab--active>button[role=tab]{color:#202b33}
+:root[data-theme=light] .shell-pane--bottom>.shell-tab-strip{background:#eceff2;border-color:#0000000b}
+:root[data-theme=light] .shell-pane--bottom .shell-tab--active:before{background:#fff9;border-color:#00000015}
+:root[data-theme=light] .shell-pane--bottom .shell-tab>button[role=tab],:root[data-theme=light] .shell-pane--bottom .shell-action,:root[data-theme=light] .shell-pane--bottom .shell-tab>.shell-tab-close{color:#64717a}
+:root[data-theme=light] .shell-pane--bottom .shell-tab--active>button[role=tab]{color:#202b33}
 :root[data-theme=light] .shell-pane .terminal-content{background:#fff}
 @media(max-width:560px){.shell-pane>.shell-tab-strip{padding-inline:6px;gap:4px}.shell-pane .shell-tab{max-width:240px;min-width:90px}.shell-pane .terminal-screen{padding:8px 10px}}
+.shell-pane--content>.shell-tab-strip{
+  height:var(--navigation-titlebar-height,44px);
+  padding:0 6px 0 8px;
+  gap:4px;
+  border-color:var(--line);
+  background:var(--content-titlebar-background,var(--raised));
+}
+:root[data-theme=light] .shell-pane--content>.shell-tab-strip{background:var(--content-titlebar-background);border-color:var(--line)}
+.shell-pane--content .shell-tabs{height:32px;gap:4px}
+.shell-pane--content .shell-tab{height:32px;min-width:92px;max-width:236px;border-radius:8px}
+.shell-pane--content .shell-tab--file{flex:0 1 236px;width:236px;min-width:112px}
+.shell-pane--content .shell-tab::after{pointer-events:none}
+.shell-pane--content .shell-tab:has(+.shell-tab:hover)::after{visibility:hidden}
+.shell-pane--content .shell-tab:not(.shell-tab--active):hover{background:color-mix(in srgb,var(--text) 7%,transparent)}
+.shell-pane--content .shell-tab--active::before{
+  border:1px solid color-mix(in srgb,var(--text) 11%,transparent);
+  border-radius:6px;
+  background:color-mix(in srgb,var(--text) 9%,transparent);
+}
+.shell-pane--content .shell-tab>button[role=tab]{
+  height:32px;
+  gap:8px;
+  padding:4px 28px 4px 10px;
+  font:400 14px/20px var(--ui-font,system-ui);
+  color:color-mix(in srgb,var(--text) 67%,transparent);
+}
+.shell-pane--content .shell-tab--file-preview>button[role=tab]{font-style:italic}
+.shell-pane--content .shell-tab:is(.shell-tab--active,:hover)>button[role=tab]{color:var(--text)}
+.shell-pane--content .shell-tab>button[role=tab]>svg{width:16px;height:16px}
+.shell-pane--content .shell-tab>.shell-tab-close{top:5px;right:5px;width:22px;height:22px;justify-content:center;color:var(--muted)}
+.shell-pane--content .shell-action{width:30px;height:30px;color:var(--muted)}
+.shell-pane--content .shell-action>svg{width:16px;height:16px}
 .terminal-resize-handle{position:absolute;top:0;transform:translateY(-8px);left:0;right:0;height:16px;z-index:5;cursor:row-resize;touch-action:none}
 .terminal-resize-handle:after{content:'';position:absolute;left:0;right:0;top:7px;height:1px;background:#ffffff40;opacity:0}
 .terminal-resize-handle:hover:after,.terminal-resize-handle:active:after{opacity:1}

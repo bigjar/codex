@@ -1,6 +1,14 @@
 [workspace]
 members = [
     "workbench",
+    "workbench/crates/types",
+    "workbench/crates/error",
+    "workbench/crates/events",
+    "workbench/crates/store",
+    "workbench/crates/artifacts",
+    "workbench/crates/receipts",
+    "workbench/crates/config",
+    "workbench/crates/sandbox",
     "aws-auth",
     "analytics",
     "agent-graph-store",
@@ -321,6 +329,14 @@ codex-utils-template = { path = "utils/template" }
 codex-user-verification = { path = "user-verification" }
 codex-v8-poc = { path = "v8-poc" }
 codex-workload-identity = { path = "workload-identity" }
+codex-workbench-types = { path = "workbench/crates/types" }
+codex-workbench-error = { path = "workbench/crates/error" }
+codex-workbench-events = { path = "workbench/crates/events" }
+codex-workbench-store = { path = "workbench/crates/store" }
+codex-workbench-artifacts = { path = "workbench/crates/artifacts" }
+codex-workbench-receipts = { path = "workbench/crates/receipts" }
+codex-workbench-config = { path = "workbench/crates/config" }
+codex-workbench-sandbox = { path = "workbench/crates/sandbox" }
 codex-windows-sandbox = { path = "windows-sandbox-rs" }
 codex-windows-sandbox-test-support = { path = "windows-sandbox-rs/tests/support" }
 core_test_support = { path = "core/tests/common" }

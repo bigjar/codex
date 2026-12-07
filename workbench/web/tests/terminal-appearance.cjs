@@ -8,7 +8,7 @@ const {toggleTerminal,waitProject,openContent}=require('./ui-navigation.cjs')
  const browser=await chromium.launch({headless:true,...(process.env.CHROME_PATH?{executablePath:process.env.CHROME_PATH}:{})})
  try{
   const page=await browser.newPage({viewport:{width:1440,height:1000}});page.setDefaultTimeout(15000)
-  await page.goto(base,{waitUntil:'networkidle'});await page.getByRole('button',{name:'打开项目文件夹',exact:true}).click();await page.getByLabel('文件夹绝对路径').fill(root);await page.getByRole('dialog').getByRole('button',{name:'打开项目',exact:true}).click();await waitProject(page,path.basename(root));await toggleTerminal(page)
+  await page.goto(base,{waitUntil:'networkidle'});await page.getByRole('button',{name:'打开项目文件夹',exact:true}).click();await require('./ui-navigation.cjs').addProjectFolder(page,root);await page.getByRole('dialog').getByRole('button',{name:'创建项目',exact:true}).click();await waitProject(page,path.basename(root));await toggleTerminal(page)
   const pane=page.getByRole('region',{name:'交互终端',exact:true}),input=pane.locator('.xterm-helper-textarea')
   const id=await pane.locator('.terminal-content').getAttribute('data-terminal-id'),tab=page.locator(`[id="shell-tab-terminal:${id}"]`)
   const command=async text=>{await input.focus();await page.keyboard.type(text);await page.keyboard.press('Enter')}

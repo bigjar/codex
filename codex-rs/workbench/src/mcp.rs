@@ -427,7 +427,12 @@ pub async fn open_for(
         .await?;
         #[cfg(target_os = "macos")]
         if mode != crate::types::Permission::FullAccess {
-            crate::execution::commands::macos_profile(&mut request.command, &root, None)?;
+            crate::execution::commands::macos_profile(
+                &mut request.command,
+                &root,
+                &permission,
+                None,
+            )?;
         }
         let (program, args) = request
             .command

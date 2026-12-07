@@ -54,6 +54,125 @@ async fn fixture(permission: &str) -> Result<(tempfile::TempDir, Arc<RunContext>
 }
 
 #[tokio::test]
+async fn git_review_tools_read_authorized_secondary_sources_and_reject_foreign_or_revoked_scopes()
+-> Result<()> {
+    let (temp, ctx) = fixture("read-only").await?;
+    ctx.app.store.put("thread","fixture",json!({"id":"fixture","workspace_id":"default","isolation":"shared","role":null,"archived":false}))?;
+    let secondary = temp.path().join("secondary");
+    std::fs::create_dir(&secondary)?;
+    let secondary = secondary.canonicalize()?;
+    let foreign = temp.path().join("foreign");
+    std::fs::create_dir(&foreign)?;
+    let foreign = foreign.canonicalize()?;
+    for (root, content) in [
+        (&ctx.root, "primary working\n"),
+        (&secondary, "secondary working\n"),
+        (&foreign, "FOREIGN_PRIVATE_CONTENT\n"),
+    ] {
+        for args in [
+            &["init"][..],
+            &["config", "user.name", "Fixture"],
+            &["config", "user.email", "fixture@example.invalid"],
+        ] {
+            codex_workbench::worktrees::git(root, args, None).await?;
+        }
+        std::fs::write(root.join("file.txt"), "base\n")?;
+        codex_workbench::worktrees::git(root, &["add", "."], None).await?;
+        codex_workbench::worktrees::git(root, &["commit", "-m", "base"], None).await?;
+        codex_workbench::worktrees::git(root, &["branch", "baseline"], None).await?;
+        std::fs::write(root.join("file.txt"), content)?;
+    }
+    let mut project = ctx.app.store.entity("project", "default")?.unwrap();
+    project["folders"] =
+        json!([{"id":"primary","path":ctx.root},{"id":"secondary","path":secondary}]);
+    ctx.app.store.put("project", "default", project.clone())?;
+    let source=codex_workbench::workspace::handle(ctx.app.clone(),"POST","default",&["git","sources"],&HashMap::new(),json!({"thread_id":"fixture","repository_root":secondary,"root":secondary,"kind":"branch","base_ref":"baseline","head_ref":"HEAD","working_tree":true})).await?;
+    let id = source["id"].as_str().unwrap();
+    let native = tools::dispatch(
+        ctx.clone(),
+        "read_git_review",
+        json!({"source_id":id,"path":"file.txt"}),
+        "secondary-native",
+        None,
+    )
+    .await?;
+    assert_eq!(native["ok"], true, "{native}");
+    assert_eq!(native["result"]["root"], json!(secondary));
+    assert!(
+        native["result"]["diff"]
+            .as_str()
+            .unwrap()
+            .contains("+secondary working")
+    );
+    let ptc = ptc::run(
+        ctx.clone(),
+        &format!(
+            "result = call_tool('read_git_review', {{'source_id': '{id}', 'path': 'file.txt'}})"
+        ),
+        "secondary-ptc",
+    )
+    .await?;
+    assert_eq!(ptc["ok"], true, "{ptc}");
+    assert!(ptc.to_string().contains("+secondary working"));
+    let primary=codex_workbench::workspace::handle(ctx.app.clone(),"POST","default",&["git","sources"],&HashMap::new(),json!({"thread_id":"fixture","root":ctx.root,"kind":"branch","base_ref":"baseline","head_ref":"HEAD","working_tree":true})).await?;
+    let result = tools::dispatch(
+        ctx.clone(),
+        "read_git_review",
+        json!({"source_id":primary["id"],"path":"file.txt"}),
+        "primary-still-primary",
+        None,
+    )
+    .await?;
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["result"]["root"], json!(ctx.root));
+    assert!(result.to_string().contains("+primary working"));
+    for (id, key, value) in [
+        ("foreign-project", "project", json!("other")),
+        ("foreign-thread", "thread_id", json!("other")),
+        ("foreign-root", "root", json!(foreign)),
+    ] {
+        let mut forged = source.clone();
+        forged["id"] = json!(id);
+        forged[key] = value;
+        ctx.app.store.put("git_review_source", id, forged)?;
+        let result = tools::dispatch(
+            ctx.clone(),
+            "read_git_review",
+            json!({"source_id":id,"path":"file.txt"}),
+            id,
+            None,
+        )
+        .await?;
+        assert_eq!(result["ok"], false, "{result}");
+        assert!(!result.to_string().contains("FOREIGN_PRIVATE_CONTENT"));
+    }
+    let agent = ctx.for_agent("child".into(), ctx.cancel.child_token());
+    assert!(
+        tools::dispatch(
+            agent,
+            "read_git_review",
+            json!({"source_id":id,"path":"file.txt"}),
+            "child-denied",
+            None
+        )
+        .await
+        .is_err()
+    );
+    project["folders"] = json!([{"id":"primary","path":ctx.root}]);
+    ctx.app.store.put("project", "default", project)?;
+    let revoked = tools::dispatch(
+        ctx.clone(),
+        "read_git_review",
+        json!({"source_id":id,"path":"file.txt"}),
+        "secondary-revoked",
+        None,
+    )
+    .await?;
+    assert_eq!(revoked["ok"], false, "{revoked}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn official_skills_keep_native_ptc_evidence_and_reject_stale_authorization() -> Result<()> {
     for ptc_mode in [false, true] {
         let (_temp, mut ctx) = fixture("read-only").await?;
@@ -134,6 +253,65 @@ async fn ptc_short_circuits_and_retains_python_shapes() -> Result<()> {
     assert_eq!(result, json!({"a":false,"b":true,"sum":6,"tail":"bc"}));
     Ok(())
 }
+
+#[tokio::test]
+async fn ptc_rejected_file_loop_recovers_with_explicit_parallel_reads() -> Result<()> {
+    let (_temp, mut ctx) = fixture("read-only").await?;
+    Arc::get_mut(&mut ctx).unwrap().request.execution_mode =
+        codex_workbench::types::ExecutionMode::Ptc;
+    std::fs::write(ctx.root.join("a.md"), "甲\n")?;
+    std::fs::write(ctx.root.join("b.md"), "乙\n")?;
+
+    let failed = tools::dispatch(
+        ctx.clone(),
+        "run_code",
+        json!({"code": "first = call_tool('read_file', {'path':'a.md'})\nfiles = ['a.md', 'b.md']\nresult = {}\nfor f in files:\n    result[f] = call_tool('read_file', {'path': f})"}),
+        "invalid-file-loop",
+        None,
+    )
+    .await?;
+    assert_eq!(failed["ok"], false, "{failed}");
+    assert_eq!(failed["outcome_unknown"], false, "{failed}");
+    let error = failed["error"].as_str().unwrap();
+    assert!(
+        error.contains("for/while") && error.contains("尚未执行"),
+        "{error}"
+    );
+    assert!(
+        ctx.app
+            .store
+            .calls(&ctx.rid)?
+            .iter()
+            .all(|call| call["name"] == "run_code"),
+        "validation must happen before the first file read"
+    );
+
+    let example = error
+        .split_once("例如 ")
+        .and_then(|(_, rest)| rest.split_once('。'))
+        .map(|(code, _)| code)
+        .unwrap();
+    let schemas = tools::schemas(&ctx).await?;
+    assert!(
+        schemas[0]["description"]
+            .as_str()
+            .unwrap()
+            .contains(example)
+    );
+    let recovered = tools::dispatch(
+        ctx,
+        "run_code",
+        json!({"code": example}),
+        "parallel-file-read",
+        None,
+    )
+    .await?;
+    assert_eq!(recovered["ok"], true, "{recovered}");
+    assert_eq!(recovered["result"][0]["result"]["content"], "甲\n");
+    assert_eq!(recovered["result"][1]["result"]["content"], "乙\n");
+    Ok(())
+}
+
 #[tokio::test]
 async fn ptc_schema_and_runtime_agree_on_unicode_code_length() -> Result<()> {
     let (_temp, mut ctx) = fixture("read-only").await?;
@@ -220,7 +398,7 @@ async fn ptc_invalid_calls_report_the_cause_and_recover_with_correct_format() ->
         (
             "result = open('audit.md')",
             "不支持函数 open",
-            "call_tool('read_file'",
+            "call_tool('run_command', {'command':'python3 analysis.py'})",
         ),
         (
             "result = call_tool('read_file', path='audit.md')",
@@ -297,6 +475,14 @@ async fn ptc_invalid_arity_is_rejected_before_any_tool_effects() -> Result<()> {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("实际收到 3 个"));
+    let missing_result = "r = call_tool('apply_patch', {'path':'should-not-exist','old_text':'','new_text':'bad'})\nr";
+    assert!(
+        ptc::run(ctx.clone(), missing_result, "missing-result")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("必须设置 result")
+    );
     assert!(!ctx.root.join("should-not-exist").exists());
     assert!(ctx.app.store.calls(&ctx.rid)?.is_empty());
     Ok(())
@@ -1249,6 +1435,59 @@ async fn official_file_primitives_keep_native_ptc_edit_restore_and_evidence() ->
 }
 
 #[tokio::test]
+async fn code_tools_locate_patch_and_restore_large_sources_by_version() -> Result<()> {
+    let (_temp, ctx) = fixture("workspace-write").await?;
+    ctx.grants
+        .lock()
+        .await
+        .extend(["apply_patch", "edit_restore"].map(String::from));
+    let path = ctx.root.join("config.py");
+    let padding = "# regular source line for a large configuration file\n".repeat(5500);
+    let original = format!("{padding}ACTIVE = False\n# end\n");
+    std::fs::write(&path, &original)?;
+    let search = tools::dispatch(
+        ctx.clone(),
+        "grep",
+        json!({"pattern":"^ACTIVE","path":"."}),
+        "locate",
+        None,
+    )
+    .await?;
+    assert_eq!(search["result"]["matches"][0]["line"], 5501);
+    assert!(ctx.observed.lock().await.is_empty());
+    let read_args = json!({"path":"config.py","start_line":5501});
+    let read = tools::dispatch(ctx.clone(), "read_file", read_args.clone(), "window", None).await?;
+    assert_eq!(read["result"]["content"], "ACTIVE = False\n# end\n");
+    assert_eq!(
+        read["result"]["version"],
+        codex_workbench::types::sha(original.as_bytes())
+    );
+    let modified = format!("# concurrent change\n{original}");
+    std::fs::write(&path, &modified)?;
+    let patch = json!({"path":"config.py","old_text":"ACTIVE = False","new_text":"ACTIVE = True"});
+    let stale = tools::dispatch(ctx.clone(), "apply_patch", patch.clone(), "stale", None).await?;
+    assert_eq!(stale["ok"], false);
+    tools::dispatch(ctx.clone(), "read_file", read_args, "reread", None).await?;
+    let edited = tools::dispatch(ctx.clone(), "apply_patch", patch, "edit", None).await?;
+    assert_eq!(edited["ok"], true, "{edited}");
+    assert_eq!(
+        std::fs::read_to_string(&path)?,
+        modified.replace("ACTIVE = False", "ACTIVE = True")
+    );
+    let undo = tools::dispatch(
+        ctx,
+        "edit_restore",
+        json!({"edit_id":edited["result"]["edit_id"]}),
+        "undo",
+        None,
+    )
+    .await?;
+    assert_eq!(undo["ok"], true);
+    assert_eq!(std::fs::read_to_string(&path)?, modified);
+    Ok(())
+}
+
+#[tokio::test]
 async fn official_file_reads_bound_bytes_and_never_treat_read_errors_as_new_files() -> Result<()> {
     let (_temp, ctx) = fixture("workspace-write").await?;
     ctx.grants.lock().await.insert("apply_patch".into());
@@ -1567,6 +1806,85 @@ async fn official_command_timeout_preserves_unknown_evidence_and_kills_descendan
         .is_err()
     );
     assert!(!ctx.root.join("replayed").exists());
+    Ok(())
+}
+
+#[cfg(all(target_os = "macos", feature = "app-server"))]
+#[tokio::test]
+async fn workspace_commands_can_use_installed_toolchains_and_private_scratch() -> Result<()> {
+    let (_temp, ctx) = fixture("workspace-write").await?;
+    std::fs::write(ctx.root.join("sample.txt"), "example")?;
+    let mut commands = vec![(
+        "temp",
+        r#"case "$TMPDIR" in "$PWD"/*) exit 1;; esac
+            test "$(stat -f '%Lp' "$TMPDIR")" = 700 &&
+            mkdir -p "$TMPDIR/tests/inputs" && rmdir "$TMPDIR/tests/inputs" "$TMPDIR/tests" &&
+            printf 'check' > "$TMPDIR/value" && cat "$TMPDIR/value""#
+            .to_owned(),
+        "check",
+    )];
+    if std::path::Path::new("/Library/Developer/CommandLineTools/usr/bin/python3").exists() {
+        commands.push((
+            "system_python",
+            r#"printf 'value = 42' > wb_fixture.py && /usr/bin/python3 -c 'from wb_fixture import value; print(value)' && test ! -d __pycache__ && rm wb_fixture.py"#.into(),
+            "42",
+        ));
+    }
+    if std::path::Path::new("/opt/homebrew/bin/python3.12").exists() {
+        commands.push((
+            "brew_python",
+            "/opt/homebrew/bin/python3.12 -c \"print(6*7)\"".into(),
+            "42",
+        ));
+    }
+    if std::env::var_os("HOME").is_some_and(|home| {
+        std::path::Path::new(&home)
+            .join(".nvm/versions/node")
+            .is_dir()
+    }) && std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        commands.push((
+            "node",
+            "node -p \"require('node:fs').realpathSync(process.execPath); require('node:fs').readFileSync('sample.txt','utf8')\"".into(),
+            "example",
+        ));
+        if std::process::Command::new("npm")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            commands.push((
+                "npm",
+                r#"version=$(npm --version) && case "$version" in [0-9]*.*.*) printf 'npm';; *) exit 1;; esac"#.into(),
+                "npm",
+            ));
+        }
+    }
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&ctx.root)
+            .status()?
+            .success()
+    );
+    commands.push(("git", "git status --short".into(), "?? sample.txt"));
+    for (name, command, expected) in commands {
+        let value =
+            automatic_local_command(ctx.clone(), "run_command", json!({"command":command}), name)
+                .await?;
+        assert_eq!(value["ok"], true, "{name} {value}");
+        assert_eq!(
+            value["result"]["commands"][0]["stdout"]
+                .as_str()
+                .unwrap()
+                .trim_end(),
+            expected,
+            "{name}"
+        );
+    }
     Ok(())
 }
 

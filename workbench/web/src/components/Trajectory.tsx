@@ -25,7 +25,11 @@ export function eventRows(events: RunEvent[], prefix: string, offset: number): R
       if(text)rows.push({...base,lane:1,label:'助手',text,detail:text,duration:end?.at_ms!==undefined&&event.at_ms!==undefined?end.at_ms-event.at_ms:undefined})
     } else if (event.kind === 'model_usage') {
       const usage = event.usage ?? {}
-      rows.push({...base, lane: 0, label: '用量', text: `${event.role ?? 'main'} · 输入 ${usage.prompt_tokens ?? 0} / 输出 ${usage.completion_tokens ?? 0} / 估算 ${usage.estimated_tokens ?? 0} tokens`, detail: json(event)})
+      const input = usage.input_tokens ?? usage.prompt_tokens ?? '未记录'
+      const output = usage.output_tokens ?? usage.completion_tokens ?? '未记录'
+      const legacyEstimate = (usage.estimated_tokens ?? 0) > 0 ? ` / 估算 ${usage.estimated_tokens}` : ''
+      const estimateLabel = event.estimated === true ? '（含估算）' : ''
+      rows.push({...base, lane: 0, label: '用量', text: `${event.role ?? 'main'} · 输入 ${input} / 输出 ${output}${legacyEstimate} tokens${estimateLabel}`, detail: json(event)})
     } else if (event.kind === 'tool_call') {
       const related = events.filter((item) => item.call_id === event.call_id && item.source_run_id === event.source_run_id)
       const end = related.find((item) => item.kind === 'tool_result')

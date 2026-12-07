@@ -25,12 +25,13 @@ impl std::error::Error for CommandOutcomeUnknown {}
 #[cfg(feature = "app-server")]
 pub fn kernel_permissions(ctx: &RunContext) -> Result<codex_core_api::PermissionProfile> {
     let grants = ctx.app.runtime.permissions.snapshot(ctx)?;
-    permissions_snapshot(ctx, &grants)
+    permissions_snapshot(ctx, &grants, None)
 }
 #[cfg(feature = "app-server")]
 fn permissions_snapshot(
     ctx: &RunContext,
     grants: &crate::permissions::Snapshot,
+    scratch: Option<&std::path::Path>,
 ) -> Result<codex_core_api::PermissionProfile> {
     scoped_permissions_roots(
         &ctx.root,
@@ -42,8 +43,8 @@ fn permissions_snapshot(
             .skip(1)
             .map(|f| f.path)
             .collect::<Vec<_>>(),
-        &grants.paths,
-        grants.network,
+        grants,
+        scratch,
     )
 }
 #[cfg(feature = "app-server")]
@@ -53,7 +54,7 @@ pub fn scoped_permissions(
     source: &std::path::Path,
     mode: Permission,
 ) -> Result<codex_core_api::PermissionProfile> {
-    scoped_permissions_roots(root, data, source, mode, &[], &[], false)
+    scoped_permissions_roots(root, data, source, mode, &[], &Default::default(), None)
 }
 #[cfg(feature = "app-server")]
 fn scoped_permissions_roots(
@@ -62,8 +63,8 @@ fn scoped_permissions_roots(
     source: &std::path::Path,
     mode: Permission,
     additional: &[PathBuf],
-    grants: &[crate::permissions::PathGrant],
-    network: bool,
+    snapshot: &crate::permissions::Snapshot,
+    scratch: Option<&std::path::Path>,
 ) -> Result<codex_core_api::PermissionProfile> {
     use codex_core_api::{AbsolutePathBuf, PermissionProfile};
     use codex_protocol::permissions::{
@@ -73,6 +74,15 @@ fn scoped_permissions_roots(
         return Ok(PermissionProfile::Disabled);
     }
     let mut entries = Vec::new();
+    if let Some(dir) = scratch {
+        entries.push(FileSystemSandboxEntry::new(
+            FileSystemPath::Path {
+                path: AbsolutePathBuf::from_absolute_path(dir)?.into(),
+            },
+            FileSystemAccessMode::Write,
+        ));
+    }
+    let grants = &snapshot.paths;
     for grant in grants {
         entries.push(FileSystemSandboxEntry::new(
             FileSystemPath::Path {
@@ -248,7 +258,7 @@ fn scoped_permissions_roots(
     }
     Ok(PermissionProfile::from_runtime_permissions(
         &fs,
-        if network {
+        if snapshot.network {
             NetworkSandboxPolicy::Enabled
         } else {
             NetworkSandboxPolicy::Restricted
@@ -302,45 +312,32 @@ async fn execute_command_inner(
     let root = codex_core_api::AbsolutePathBuf::from_absolute_path(&ctx.root)?;
     let mut env: std::collections::HashMap<String, String> = std::env::vars()
         .filter(|(name, _)| {
-            !["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL"]
-                .iter()
-                .any(|part| name.to_uppercase().contains(part))
+            let name = name.to_ascii_uppercase();
+            // Git's injected -c settings are a counted key/value array. Dropping
+            // only the keys breaks all Git invocations and exposes orphan values.
+            !matches!(name.as_str(), "GIT_CONFIG_COUNT" | "GIT_CONFIG_PARAMETERS")
+                && !name.starts_with("GIT_CONFIG_VALUE_")
+                && !["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL"]
+                    .iter()
+                    .any(|part| name.contains(part))
         })
         .collect();
-    struct Scratch(PathBuf);
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-            if let Some(p) = self.0.parent() {
-                let _ = std::fs::remove_dir(p);
-            }
-        }
-    }
-    let temporary = ctx.root.join(".agent-tmp");
-    if let Ok(meta) = std::fs::symlink_metadata(&temporary) {
-        ensure!(
-            meta.is_dir() && !meta.file_type().is_symlink(),
-            "命令临时目录不能是符号链接或普通文件"
-        );
-    }
-    let scratch = temporary.join(crate::types::id("cmd"));
-    std::fs::create_dir_all(&scratch)?;
-    let _scratch_guard = Scratch(scratch.clone());
-    ensure!(
-        scratch.canonicalize()?
-            == ctx.root.canonicalize()?.join(".agent-tmp").join(
-                scratch
-                    .file_name()
-                    .ok_or_else(|| anyhow::anyhow!("临时目录身份无效"))?
-            ),
-        "命令临时目录被重定向"
-    );
+    // Keep temporary test drivers and interpreter caches out of the user's patch,
+    // including when the host is terminated before destructors can run.
+    let mut temporary = tempfile::Builder::new();
+    temporary.prefix("nexus-command-");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700))?;
+        temporary.permissions(std::fs::Permissions::from_mode(0o700));
     }
+    let temp_dir = temporary.tempdir()?;
+    let scratch = temp_dir.path().canonicalize()?;
     env.insert("TMPDIR".into(), scratch.to_string_lossy().into());
+    if ctx.request.permission_mode != Permission::FullAccess && !elevated {
+        env.entry("PYTHONDONTWRITEBYTECODE".into())
+            .or_insert_with(|| "1".into());
+    }
     env.insert("GIT_OPTIONAL_LOCKS".into(), "0".into());
     let argv = if let Some(input) = stdin {
         ensure!(input.len() <= 64000, "Hook标准输入超过64 KB");
@@ -425,14 +422,40 @@ async fn execute_command_inner(
         cancellation: execution_cancel,
     };
     let result: Result<_> = async {
+        let permission = if elevated {
+            codex_core_api::PermissionProfile::Disabled
+        } else {
+            permissions_snapshot(&ctx, &grants, Some(&scratch))?
+        };
+        if ctx.request.permission_mode != Permission::FullAccess
+            && !elevated
+            && !params.env.contains_key("GIT_CONFIG_GLOBAL")
+            && let Some(home) = params.env.get("HOME").map(PathBuf::from)
+        {
+            // Git fails before reading repository settings if the sandbox rejects
+            // its default user config. Preserve any explicitly readable config.
+            let fs = permission.file_system_sandbox_policy();
+            if !fs.can_read_local_path_with_cwd(&home.join(".gitconfig"), &ctx.root) {
+                let xdg = params
+                    .env
+                    .get("XDG_CONFIG_HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".config"))
+                    .join("git/config");
+                let global = if fs.can_read_local_path_with_cwd(&xdg, &ctx.root) {
+                    xdg
+                } else {
+                    PathBuf::from("/dev/null")
+                };
+                params
+                    .env
+                    .insert("GIT_CONFIG_GLOBAL".into(), global.to_string_lossy().into());
+            }
+        }
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut request = codex_core::exec::build_exec_request(
             params,
-            &if elevated {
-                codex_core_api::PermissionProfile::Disabled
-            } else {
-                permissions_snapshot(&ctx, &grants)?
-            },
+            &permission,
             &root,
             &[root.clone().into()],
             &None,
@@ -446,21 +469,9 @@ async fn execute_command_inner(
             macos_profile(
                 &mut request.command,
                 &ctx.root,
+                &permission,
                 job.as_ref().and_then(|j| j.port),
             )?;
-            for folder in crate::workspace::project_roots::scoped(
-                &ctx.app,
-                &ctx.request.workspace_id,
-                &ctx.root,
-            )?
-            .into_iter()
-            .skip(1)
-            {
-                macos_profile(&mut request.command, &folder.path, None)?;
-            }
-            for grant in &grants.paths {
-                macos_profile(&mut request.command, &grant.path, None)?;
-            }
         }
         use codex_protocol::error::{CodexErrorDetails, SandboxErr};
         match codex_core::sandboxing::execute_env(request, stream).await {
@@ -492,6 +503,7 @@ async fn execute_command_inner(
 pub(crate) fn macos_profile(
     command: &mut [String],
     root: &std::path::Path,
+    permission: &codex_core_api::PermissionProfile,
     port: Option<u16>,
 ) -> Result<()> {
     let index = command
@@ -504,10 +516,14 @@ pub(crate) fn macos_profile(
     // dyld needs the root inode; path resolution needs ancestor metadata only.
     // No file data, directory contents, writes or descendant grants are added.
     profile.push_str("\n(allow file-read* file-test-existence (literal \"/\"))\n");
+    let roots = permission
+        .file_system_sandbox_policy()
+        .get_readable_roots_with_cwd(root);
     // macOS path aliases need the symlink inode itself, never their children.
     for alias in ["/var", "/tmp", "/etc"] {
         if std::fs::symlink_metadata(alias).is_ok_and(|m| m.file_type().is_symlink())
-            && std::fs::canonicalize(alias).is_ok_and(|target| root.starts_with(target))
+            && std::fs::canonicalize(alias)
+                .is_ok_and(|target| roots.iter().any(|r| r.as_path().starts_with(&target)))
         {
             profile.push_str(&format!(
                 "\n(allow file-read* file-test-existence (literal {}))\n",
@@ -515,7 +531,11 @@ pub(crate) fn macos_profile(
             ));
         }
     }
-    for parent in root.ancestors().skip(1) {
+    let parents: std::collections::BTreeSet<_> = roots
+        .iter()
+        .flat_map(|r| r.as_path().ancestors().skip(1))
+        .collect();
+    for parent in parents {
         let literal = serde_json::to_string(
             parent
                 .to_str()

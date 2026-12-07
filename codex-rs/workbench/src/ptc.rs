@@ -11,10 +11,12 @@ const MAX_AST_NODES: usize = 240;
 const MAX_TOOL_CALLS: usize = 12;
 const BASE_RESULT_BYTES: usize = 40_000;
 const MAX_RESULT_BYTES: usize = 4_000_000;
+const PARALLEL_READ_EXAMPLE: &str = "result = parallel([tool_call('read_file', {'path':'a.md'}), tool_call('read_file', {'path':'b.md'})])";
+const SCRIPT_GUIDANCE: &str = "需要执行 Python 脚本（例如生成 XLSX）时，若本次目录提供 run_command，可先用 apply_patch 保存脚本，再通过 result = call_tool('run_command', {'command':'python3 analysis.py'}) 在现有权限下运行。脚本内容是文件数据，不要作为 PTC 语句执行。";
 
 pub(crate) fn tool_description() -> String {
     format!(
-        "执行受限 PTC 程序，不是通用 Python。代码最多 {MAX_CODE_CHARS} 个 Unicode 字符（含空白、注释和字符串），顶层最多 {MAX_STATEMENTS} 条语句、AST 最多 {MAX_AST_NODES} 个计数节点、串行与并发合计最多 {MAX_TOOL_CALLS} 次底层调用。支持赋值、if、下标、切片、有限运算及 call_tool、tool_call、parallel、len、sorted、sum、min、max，必须设置 result。call_tool('工具名', {{参数对象}}) 恰好两个位置参数，例如 result = call_tool('read_file', {{'path':'report.md'}})；tool_call 同签名，仅构造供 parallel 使用的描述。parallel([tool_call(...)]) 仅支持只读并发工具；禁止嵌套 run_code。禁止 import、循环、函数定义、属性/方法调用、关键字参数和任意 Python 函数（包括 open）。文件读写须通过目录中的 read_file/apply_patch 等工具。长文分成多次受控编辑，每次修改前读取当前文件，禁止为规避限制改用 open。字符串拼接/重复最多40000字节，列表拼接/重复最多40000项；result JSON 基础预算 {BASE_RESULT_BYTES} 字节，叠加本次实际工具返回字节，整体最多 {MAX_RESULT_BYTES} 字节。底层工具参数见开发指令中的目录。"
+        "执行受限 PTC 程序，不是通用 Python。不要写 for/while、推导式或 open()。批量读取已知文件时，逐个列出只读调用：{PARALLEL_READ_EXAMPLE}。需要按顺序执行的操作逐条写 call_tool(...)。{SCRIPT_GUIDANCE}代码最多 {MAX_CODE_CHARS} 个 Unicode 字符（含空白、注释和字符串），顶层最多 {MAX_STATEMENTS} 条语句、AST 最多 {MAX_AST_NODES} 个计数节点、串行与并发合计最多 {MAX_TOOL_CALLS} 次底层调用。支持赋值、if、下标、切片、有限运算及 call_tool、tool_call、parallel、len、sorted、sum、min、max，必须设置 result。call_tool('工具名', {{参数对象}}) 恰好两个位置参数，例如 result = call_tool('read_file', {{'path':'report.md'}})；tool_call 同签名，仅构造供 parallel 使用的描述。parallel 仅支持只读并发工具；禁止嵌套 run_code。禁止 import、函数定义、属性/方法调用、关键字参数和任意 Python 函数。文件读写须通过目录中的 read_file/apply_patch 等工具。长文分成多次受控编辑，每次修改前读取当前文件，禁止为规避限制改用 open。字符串拼接/重复最多40000字节，列表拼接/重复最多40000项；result JSON 基础预算 {BASE_RESULT_BYTES} 字节，叠加本次实际工具返回字节，整体最多 {MAX_RESULT_BYTES} 字节。底层工具参数见开发指令中的目录。"
     )
 }
 
@@ -81,6 +83,10 @@ pub async fn run(ctx: Arc<RunContext>, code: &str, parent: &str) -> Result<Value
         count <= MAX_AST_NODES,
         "PTC AST 超过 {MAX_AST_NODES} 个计数节点限制。请简化表达式或拆分程序。"
     );
+    ensure!(
+        suite.iter().any(may_assign_result),
+        "必须设置 result；本次程序尚未执行"
+    );
     let mut interpreter = Interpreter {
         ctx,
         parent: parent.into(),
@@ -102,6 +108,15 @@ pub async fn run(ctx: Arc<RunContext>, code: &str, parent: &str) -> Result<Value
     );
     Ok(result)
 }
+fn may_assign_result(stmt: &ast::Stmt) -> bool {
+    match stmt {
+        ast::Stmt::Assign(a) => {
+            matches!(a.targets.first(), Some(ast::Expr::Name(n)) if n.id.as_str() == "result")
+        }
+        ast::Stmt::If(a) => a.body.iter().chain(&a.orelse).any(may_assign_result),
+        _ => false,
+    }
+}
 fn validate_stmt(stmt: &ast::Stmt, count: &mut usize) -> Result<()> {
     *count += 1;
     match stmt {
@@ -120,6 +135,9 @@ fn validate_stmt(stmt: &ast::Stmt, count: &mut usize) -> Result<()> {
             Ok(())
         }
         ast::Stmt::Expr(a) => validate_expr(&a.value, count),
+        ast::Stmt::For(_) | ast::Stmt::While(_) => bail!(
+            "PTC 不支持 for/while 循环；本次程序尚未执行。批量读取请逐个列出只读调用，例如 {PARALLEL_READ_EXAMPLE}。需要按顺序执行的操作请逐条写 call_tool(...)。"
+        ),
         _ => bail!("禁止 import、循环、函数定义及其他语句"),
     }
 }
@@ -200,6 +218,11 @@ fn validate_expr(expr: &ast::Expr, count: &mut usize) -> Result<()> {
                     "PTC 只允许按名称调用内置函数；不支持动态函数表达式。正确示例：result = call_tool('read_file', {{'path':'report.md'}})。"
                 ),
             };
+            if name == "open" {
+                bail!(
+                    "PTC 不支持函数 open(...)；本次程序尚未执行。读写文本请用 call_tool('read_file', {{'path':'report.md'}}) 或 call_tool('apply_patch', {{参数对象}})。{SCRIPT_GUIDANCE}"
+                );
+            }
             ensure!(
                 matches!(
                     name,

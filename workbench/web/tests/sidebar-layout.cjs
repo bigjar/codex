@@ -83,16 +83,16 @@ const assert=require('node:assert/strict')
     await p8.getByText('已归档聊天 · 1',{exact:true}).click()
     await p8.getByRole('button',{name:'归档历史仍可访问',exact:true}).hover()
     assert.equal(await p8.getByRole('button',{name:'恢复聊天 归档历史仍可访问',exact:true}).isEnabled(),true)
-    // Search temporarily reveals a match inside a collapsed project without
+    // Search finds a chat without expanding the collapsed project or
     // changing the restored transcript or losing expanded-list history.
     await p8.locator('.project-heading > button:first-child').click()
     assert.equal(await p8.getByRole('button',{name:'项目8聊天17',exact:true}).isVisible(),false)
     await page.locator('.sidebar').getByRole('button',{name:'搜索',exact:true}).click()
-    await page.getByRole('textbox',{name:'搜索会话',exact:true}).fill('项目8聊天17')
-    await p8.getByRole('button',{name:'项目8聊天17',exact:true}).waitFor()
-    assert.deepEqual(await threadNames(p8),['项目8聊天17'])
+    await page.getByRole('combobox',{name:'搜索聊天或运行命令',exact:true}).fill('项目8聊天17')
+    await page.getByRole('listbox',{name:'搜索结果'}).getByRole('option').filter({hasText:'项目8聊天17'}).waitFor()
+    assert.equal(await p8.getByRole('button',{name:'项目8聊天17',exact:true}).isVisible(),false)
     assert.equal(await page.getByText('历史保留：项目8聊天18',{exact:true}).isVisible(),true)
-    await page.getByRole('button',{name:'清除搜索',exact:true}).click()
+    await page.keyboard.press('Escape')
     await p8.locator('.project-heading > button:first-child').click()
     assert.equal(await p8.getByRole('button',{name:'项目8聊天17',exact:true}).isVisible(),true)
     assert.equal((await threadNames(p8)).filter(name=>name.startsWith('项目8聊天')).length,18)
@@ -125,44 +125,46 @@ const assert=require('node:assert/strict')
     assert.equal((await threadNames(section(recentSingleton,'最近'))).length,12)
     assert.equal(await more(section(recentSingleton,'最近')).count(),0)
     assert.equal(await recentSingleton.getByText('历史保留：最近聊天12',{exact:true}).isVisible(),true)
-    // Running background chats must sort ahead of newer idle/selected chats,
-    // including rows that used to fall beyond the initial page limit.
-    const runningThreads=allThreads.map(item=>({...item}))
-    const running=runningThreads.find(item=>item.id==='p8-t17')
-    const waiting=runningThreads.find(item=>item.id==='p8-t18')
-    running.active_run={id:'background-run',status:'running'}
-    waiting.active_run={id:'background-wait',status:'waiting'}
-    runningThreads.find(item=>item.id==='recent-12').active_run={id:'recent-run',status:'running'}
-    const idlePin=thread('idle-pin','空闲置顶聊天','p2',28,{pinned:true})
-    const runPin=thread('run-pin','运行置顶聊天','p2',1,{pinned:true,active_run:{id:'pin-run',status:'running'}})
-    const idleSection=thread('idle-section','空闲分区聊天','p2',28)
-    const runSection=thread('run-section','运行分区聊天','p2',1,{active_run:{id:'section-run',status:'running'}})
-    runningThreads.push(idlePin,runPin,idleSection,runSection)
+    // Status and selection do not outrank actual update timestamps.
+    const sortedThreads=[
+      thread('sort-new','最近更新聊天','p1',28),
+      thread('sort-running','较旧运行聊天','p1',20,{active_run:{id:'background-run',status:'running'}}),
+      thread('sort-waiting','较旧等待聊天','p1',10,{active_run:{id:'background-wait',status:'waiting'}}),
+      thread('sort-old','最早聊天','p1',1),
+      thread('recent-new','最近列表新聊天','missing',28),
+      thread('recent-running','最近列表运行聊天','missing',1,{active_run:{id:'recent-run',status:'running'}}),
+      thread('idle-pin','空闲置顶聊天','p2',28,{pinned:true}),
+      thread('run-pin','运行置顶聊天','p2',1,{pinned:true,active_run:{id:'pin-run',status:'running'}}),
+      thread('idle-section','空闲分区聊天','p2',28),
+      thread('run-section','运行分区聊天','p2',1,{active_run:{id:'section-run',status:'running'}})
+    ]
     const preferences={thread_sections:{'idle-section':'任务','run-section':'任务'}}
-    const runningPage=await open([...defaults,...extras],runningThreads,'p8-t1',preferences)
-    const runningGroup=group(runningPage,'p8')
-    assert.deepEqual(await threadNames(runningGroup),['项目8聊天17','项目8聊天18','项目8聊天1','项目8聊天2','项目8聊天3'])
-    assert.equal(await runningGroup.getByText('运行中',{exact:true}).count(),1)
-    assert.equal(await runningGroup.getByText('等待输入',{exact:true}).count(),1)
-    assert.equal((await threadNames(section(runningPage,'最近')))[0],'最近聊天12')
-    assert.equal((await threadNames(section(runningPage,'置顶')))[0],'运行置顶聊天')
-    assert.deepEqual(await threadNames(section(runningPage,'任务')),['运行分区聊天','空闲分区聊天'])
-    assert.equal(await runningPage.getByText('历史保留：项目8聊天1',{exact:true}).isVisible(),true)
-    // Polling promotes newly started work and restores timestamp order on finish.
-    delete running.active_run;delete waiting.active_run
-    await runningPage.waitForFunction(()=>document.querySelector('#project-threads-p8 .thread-row')?.getAttribute('aria-label')==='项目8聊天1')
-    running.active_run={id:'background-run-2',status:'running'}
-    await runningGroup.locator('.thread-row').first().filter({hasText:'项目8聊天17'}).waitFor()
-
-    const manualPage=await open([...defaults,...extras],runningThreads,'p8-t1',{
-      ...preferences,sort:'manual',thread_order:['p8-t3','p8-t2','p8-t1','p8-t18','p8-t17','idle-section','run-section'],
-      pinned_order:['project:pinned','thread:idle-pin','thread:pin-chat','thread:run-pin']
+    const sortedPage=await open(defaults,[...sortedThreads].reverse(),'sort-old',preferences)
+    const sortedGroup=group(sortedPage,'p1')
+    const expected=['最近更新聊天','较旧运行聊天','较旧等待聊天','最早聊天']
+    assert.deepEqual(await threadNames(sortedGroup),expected,'descending update time regardless of API order, run state or selection')
+    assert.equal(await sortedGroup.getByText('运行中',{exact:true}).count(),1)
+    assert.equal(await sortedGroup.getByText('等待输入',{exact:true}).count(),1)
+    assert.deepEqual(await threadNames(section(sortedPage,'最近')),['最近列表新聊天','最近列表运行聊天'])
+    assert.deepEqual(await threadNames(section(sortedPage,'置顶')),['空闲置顶聊天','运行置顶聊天'])
+    assert.deepEqual(await threadNames(section(sortedPage,'任务')),['空闲分区聊天','运行分区聊天'])
+    for(const title of ['最近更新聊天','最早聊天']){
+      await sortedGroup.getByRole('button',{name:title,exact:true}).click()
+      await sortedPage.getByText('历史保留：'+title,{exact:true}).waitFor()
+      assert.deepEqual(await threadNames(sortedGroup),expected,'opening another chat preserves its chronological position')
+    }
+    // An idle chat moves to the front only when its timestamp actually changes.
+    sortedThreads.find(item=>item.id==='sort-old').updated_at='2026-10-29T00:00:00Z'
+    await sortedPage.waitForFunction(()=>document.querySelector('#project-threads-p1 .thread-row')?.getAttribute('aria-label')==='最早聊天')
+    assert.deepEqual(await threadNames(sortedGroup),['最早聊天','最近更新聊天','较旧运行聊天','较旧等待聊天'])
+    const manualPage=await open(defaults,sortedThreads,'sort-old',{
+      ...preferences,sort:'manual',thread_order:['sort-waiting','sort-new','sort-old','sort-running','idle-section','run-section'],
+      pinned_order:['thread:idle-pin','thread:run-pin']
     })
-    assert.deepEqual(await threadNames(group(manualPage,'p8')),['项目8聊天17','项目8聊天3','项目8聊天2','项目8聊天1','项目8聊天18'])
-    assert.equal((await threadNames(section(manualPage,'最近')))[0],'最近聊天12')
-    assert.deepEqual((await threadNames(section(manualPage,'置顶'))).slice(0,4),['运行置顶聊天','置顶工程聊天','空闲置顶聊天','全局置顶聊天'])
-    assert.deepEqual(await threadNames(section(manualPage,'任务')),['运行分区聊天','空闲分区聊天'])
+    assert.deepEqual(await threadNames(group(manualPage,'p1')),['较旧等待聊天','最近更新聊天','最早聊天','较旧运行聊天'])
+    assert.deepEqual(await threadNames(section(manualPage,'置顶')),['空闲置顶聊天','运行置顶聊天'])
+    assert.deepEqual(await threadNames(section(manualPage,'任务')),['空闲分区聊天','运行分区聊天'])
     assert.deepEqual(errors,[])
-    console.log('PASS: sidebar caps, selected chat restoration, expansion, pins, sections, search, archived/unavailable recents, running/waiting priority before caps, manual order and live start/finish updates')
+    console.log('PASS: sidebar caps, selected chat restoration, expansion, pins, sections, search, archived/unavailable recents, descending timestamps independent of status/selection, live timestamp updates and manual order')
   }finally{await browser.close()}
 })().catch(error=>{console.error(error);process.exitCode=1})

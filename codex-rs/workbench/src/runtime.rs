@@ -12,10 +12,12 @@ use std::{
     sync::Arc,
     time::Instant,
 };
-use tokio::sync::{Mutex, Notify, oneshot};
+use tokio::sync::{Mutex, oneshot};
 use tokio_util::sync::CancellationToken;
 #[cfg(feature = "app-server")]
 pub(crate) mod app_server;
+#[cfg(feature = "app-server")]
+mod delivery_followup;
 #[cfg(feature = "app-server")]
 pub(crate) mod memory;
 #[cfg(feature = "app-server")]
@@ -37,9 +39,11 @@ pub struct Runtime {
     pub active: Mutex<HashMap<String, Arc<RunContext>>>,
     pub app_loads: Mutex<HashMap<String, CancellationToken>>,
     pub interactions: Mutex<HashMap<String, oneshot::Sender<Value>>>,
-    pub changed: Notify,
+    pub events: crate::events::EventBus,
     pub address: Mutex<String>,
     pub session_queries: tokio::sync::Semaphore,
+    #[cfg(feature = "app-server")]
+    pub inspect_pool: app_server::sessions::InspectPool,
     pub jobs: Mutex<HashMap<String, Arc<crate::processes::Job>>>,
     pub hook_tasks: Mutex<crate::plugin_hooks::asynchronous::Registry>,
     pub hook_models: Mutex<HashMap<String, Arc<crate::plugin_hooks::models::Scope>>>,
@@ -54,9 +58,11 @@ impl Default for Runtime {
             active: Default::default(),
             app_loads: Default::default(),
             interactions: Default::default(),
-            changed: Default::default(),
+            events: Default::default(),
             address: Default::default(),
             session_queries: tokio::sync::Semaphore::new(1),
+            #[cfg(feature = "app-server")]
+            inspect_pool: Default::default(),
             jobs: Default::default(),
             hook_tasks: Default::default(),
             hook_models: Default::default(),
@@ -91,6 +97,8 @@ pub struct Budget {
     pub used: u64,
     pub reserved: u64,
     pub limit: Option<u64>,
+    pub main_request_denied: bool,
+    pub user_cancelled: bool,
 }
 pub fn is_native_agent_tool(name: &str) -> bool {
     matches!(
@@ -165,7 +173,10 @@ impl RunContext {
             event["agent_id"] = json!(agent);
         }
         let value = self.app.store.event(&self.rid, event)?;
-        self.app.runtime.changed.notify_waiters();
+        self.app
+            .runtime
+            .events
+            .publish_run_event(&self.rid, value.clone());
         Ok(value)
     }
     pub async fn checkpoint(&self) -> Result<()> {
@@ -322,11 +333,11 @@ impl InteractionCleanup {
                 .as_str()
                 .is_some_and(|s| matches!(s, "running" | "waiting"))
         {
-            self.app.store.event(
+            let event = self.app.store.event(
                 &self.rid,
                 json!({"kind":"mcp_elicitation_resolved","elicitation_id":self.id,"status":status}),
             )?;
-            self.app.runtime.changed.notify_waiters();
+            self.app.runtime.events.publish_run_event(&self.rid, event);
         }
         self.armed = false;
         Ok(())
@@ -557,6 +568,16 @@ impl Workbench {
                 progress.round_has_tools = false;
                 progress.round_has_progress = false;
                 progress.passed_checks.clear();
+                progress.delivery_check = None;
+                progress.office_delivery = false;
+                progress.verification_script = None;
+                progress.changed_after_delivery_check = false;
+                crate::deliveries::legacy_command_checks::on_resume(
+                    self,
+                    &mut progress,
+                    parent,
+                    &prior,
+                )?;
             }
             for call in self.store.calls(parent)? {
                 if call["phase"] == "executing"
@@ -644,97 +665,119 @@ impl Workbench {
             .await
             .insert(rid.clone(), ctx.clone());
         drop(configuration_guard);
-        tokio::spawn(async move {
-            let timer_ctx = ctx.clone();
-            let timer = tokio::spawn(async move {
-                timer_ctx.time_limit_reached().await;
-                *timer_ctx.limit_reason.lock().await = Some("运行时间预算已用完".into());
-                timer_ctx.cancel.cancel();
-            });
-            let result = async {
-                crate::deliveries::begin(&ctx).await?;
-                run(ctx.clone()).await
-            }
-            .await;
-            crate::plugin_hooks::models::settle(&ctx, result.is_err()).await;
-            if result.is_err()
-                && let Err(error) = crate::plugin_hooks::asynchronous::close(&ctx, true).await
-            {
-                let _ = ctx
-                    .emit(json!({"kind":"error","message":format!("后台检查收束失败：{error}")}));
-            }
-            let _ = crate::mcp_apps::finish_action(&ctx).await;
-            timer.abort();
-            ctx.app.runtime.node_repl.shutdown_run(&ctx.rid).await;
-            ctx.app.computer.release(&ctx.rid).await;
-            let mut browser_preserved = false;
-            if ctx.cancel.is_cancelled() {
-                ctx.app.browser.cancel(&ctx.rid).await;
-            } else if result.is_err() {
-                browser_preserved = ctx.app.browser.finish(&ctx.rid).await;
-            }
-            if let Err(error) = result {
-                let reason = ctx.limit_reason.lock().await.clone();
-                let cancelled = ctx.cancel.is_cancelled();
-                let text = reason.clone().unwrap_or_else(|| {
-                    if cancelled {
-                        "任务已取消".to_string()
-                    } else {
-                        let raw = error.to_string();
-                        let message = serde_json::from_str::<Value>(&raw)
-                            .ok()
-                            .and_then(|value| {
-                                value["detail"]
-                                    .as_str()
-                                    .or(value["error"]["message"].as_str())
-                                    .or(value["message"].as_str())
-                                    .map(str::to_string)
-                            })
-                            .unwrap_or(raw);
-                        format!(
-                            "运行失败：{message}{}",
-                            if browser_preserved {
-                                "\n\n浏览器页面已保留，可在右侧人工接管或继续任务。"
-                            } else {
-                                ""
-                            }
-                        )
-                    }
+        let run_span = tracing::info_span!(
+            "run_lifecycle",
+            run_id = %ctx.rid,
+            thread_id = %ctx.request.thread_id,
+            workspace_id = %ctx.request.workspace_id
+        );
+        tracing::info!(
+            parent: &run_span,
+            execution_mode = ?ctx.request.execution_mode,
+            permission_mode = ?ctx.request.permission_mode,
+            "starting workbench run"
+        );
+        tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                let timer_ctx = ctx.clone();
+                let timer = tokio::spawn(async move {
+                    timer_ctx.time_limit_reached().await;
+                    *timer_ctx.limit_reason.lock().await = Some("运行时间预算已用完".into());
+                    timer_ctx.cancel.cancel();
                 });
-                let status = if reason.is_some() || text.contains("预算") {
-                    "paused"
-                } else if cancelled {
-                    "cancelled"
-                } else {
-                    "failed"
-                };
-                let _ = ctx.emit(json!({"kind":"error","message":text}));
-                let _ = ctx.checkpoint().await;
-                let _ = finalize_with_delivery(
-                    &ctx,
-                    status,
-                    &text,
-                    json!({"thread_id":ctx.request.thread_id}),
-                )
+                let result = async {
+                    crate::deliveries::begin(&ctx).await?;
+                    run(ctx.clone()).await
+                }
                 .await;
-            }
-            let _ = crate::messaging::finished(&ctx).await;
-            ctx.app.runtime.permissions.finish_turn(&ctx.rid);
-            ctx.app.runtime.active.lock().await.remove(&ctx.rid);
-            ctx.app
-                .runtime
-                .hook_tasks
-                .lock()
-                .await
-                .closed
-                .remove(&ctx.rid);
-            ctx.app.runtime.changed.notify_waiters();
-        });
+                crate::plugin_hooks::models::settle(&ctx, result.is_err()).await;
+                if result.is_err()
+                    && let Err(error) = crate::plugin_hooks::asynchronous::close(&ctx, true).await
+                {
+                    let _ = ctx.emit(
+                        json!({"kind":"error","message":format!("后台检查收束失败：{error}")}),
+                    );
+                }
+                let _ = crate::mcp_apps::finish_action(&ctx).await;
+                timer.abort();
+                ctx.app.runtime.node_repl.shutdown_run(&ctx.rid).await;
+                ctx.app.computer.release(&ctx.rid).await;
+                let mut browser_preserved = false;
+                if ctx.cancel.is_cancelled() {
+                    ctx.app.browser.cancel(&ctx.rid).await;
+                } else if result.is_err() {
+                    browser_preserved = ctx.app.browser.finish(&ctx.rid).await;
+                }
+                if let Err(error) = result {
+                    let reason = ctx.limit_reason.lock().await.clone();
+                    let cancelled = ctx.cancel.is_cancelled();
+                    let text = reason.clone().unwrap_or_else(|| {
+                        if cancelled {
+                            "任务已取消".to_string()
+                        } else {
+                            let raw = error.to_string();
+                            let message = serde_json::from_str::<Value>(&raw)
+                                .ok()
+                                .and_then(|value| {
+                                    value["detail"]
+                                        .as_str()
+                                        .or(value["error"]["message"].as_str())
+                                        .or(value["message"].as_str())
+                                        .map(str::to_string)
+                                })
+                                .unwrap_or(raw);
+                            format!(
+                                "运行失败：{message}{}",
+                                if browser_preserved {
+                                    "\n\n浏览器页面已保留，可在右侧人工接管或继续任务。"
+                                } else {
+                                    ""
+                                }
+                            )
+                        }
+                    });
+                    let status = if reason.is_some() || text.contains("预算") {
+                        "paused"
+                    } else if cancelled {
+                        "cancelled"
+                    } else {
+                        "failed"
+                    };
+                    let _ = ctx.checkpoint().await;
+                    let _ = finalize_with_delivery(
+                        &ctx,
+                        status,
+                        &text,
+                        json!({"thread_id":ctx.request.thread_id,"stop_reason":text}),
+                    )
+                    .await;
+                }
+                let _ = crate::messaging::finished(&ctx).await;
+                ctx.app.runtime.permissions.finish_turn(&ctx.rid);
+                ctx.app.runtime.active.lock().await.remove(&ctx.rid);
+                ctx.app
+                    .runtime
+                    .hook_tasks
+                    .lock()
+                    .await
+                    .closed
+                    .remove(&ctx.rid);
+                ctx.app.runtime.events.close_run(&ctx.rid);
+                tracing::info!(
+                    elapsed_ms = ctx.started.elapsed().as_millis() as u64,
+                    "workbench run lifecycle finished"
+                );
+            },
+            run_span,
+        ));
         Ok(rid)
     }
     pub async fn cancel_run(&self, rid: &str) -> Result<()> {
         let ctx = self.runtime.active.lock().await.get(rid).cloned();
         if let Some(ctx) = ctx {
+            if let Ok(mut budget) = ctx.budget.lock() {
+                budget.user_cancelled = true;
+            }
             ctx.cancel.cancel();
             self.browser.cancel(rid).await;
         }
@@ -819,8 +862,16 @@ async fn run(ctx: Arc<RunContext>) -> Result<()> {
             json!({"thread_id":ctx.request.thread_id,"operation":"mcp_app"}),
         )
         .await?;
-        ctx.app.runtime.changed.notify_waiters();
         return Ok(());
+    }
+    #[cfg(feature = "app-server")]
+    if let Some(feedback) = delivery_followup::feedback(&ctx).await {
+        ctx.emit(
+            json!({"kind":"delivery_verification_requested","message":"正在补充最终代码验收"}),
+        )?;
+        text = app_server::run(ctx.clone(), Some(feedback)).await?;
+        crate::plugin_hooks::asynchronous::settle(&ctx, false).await?;
+        ensure!(!ctx.cancel.is_cancelled(), "任务已取消");
     }
     let progress = ctx.progress.lock().await.clone();
     let mut verification = acceptance(
@@ -884,6 +935,43 @@ async fn run(ctx: Arc<RunContext>) -> Result<()> {
                 .unwrap_or_else(|e| json!({"verdict":"unverified","feedback":e.to_string()}));
         }
     }
+    let progress = ctx.progress.lock().await.clone();
+    let status = status_before_delivery(&ctx, &progress, &verification)?;
+    let mut usage = ctx.app.store.run(&ctx.rid)?["usage"].clone();
+    if let Ok(budget) = ctx.budget.lock() {
+        usage["budget_used_tokens"] = json!(budget.used);
+    }
+    ctx.app.store.usage(&ctx.rid, &usage)?;
+    ctx.checkpoint().await?;
+    ensure!(!ctx.cancel.is_cancelled(), "任务已取消");
+    finalize_with_delivery(&ctx,status,&text,json!({"verification":verification,"checks":progress.passed_checks,"thread_id":ctx.request.thread_id,"elapsed_ms":ctx.started.elapsed().as_millis()})).await?;
+    Ok(())
+}
+
+fn status_before_delivery(
+    ctx: &RunContext,
+    progress: &Progress,
+    verification: &Value,
+) -> Result<&'static str> {
+    Ok(
+        if !progress.unknown.is_empty()
+            || unfinished_work(ctx)?
+            || matches!(
+                verification["status"].as_str(),
+                Some("failed" | "unverified")
+            )
+            || verification
+                .get("review")
+                .is_some_and(|r| r["verdict"] != "satisfied")
+        {
+            "needs_attention"
+        } else {
+            "completed"
+        },
+    )
+}
+
+fn unfinished_work(ctx: &RunContext) -> Result<bool> {
     let todos = ctx
         .app
         .store
@@ -892,44 +980,175 @@ async fn run(ctx: Arc<RunContext>) -> Result<()> {
     let unfinished = todos["items"]
         .as_array()
         .is_some_and(|items| items.iter().any(|i| i["status"] != "completed"));
-    let progress = ctx.progress.lock().await.clone();
     let goal = ctx.app.store.entity("goal", &ctx.request.thread_id)?;
-    let status = if progress.blocked()
-        || unfinished
+    Ok(unfinished
         || goal
             .as_ref()
-            .is_some_and(|g| matches!(g["status"].as_str(), Some("active" | "blocked" | "paused")))
-        || matches!(
-            verification["status"].as_str(),
-            Some("failed" | "unverified")
-        )
-        || verification
-            .get("review")
-            .is_some_and(|r| r["verdict"] != "satisfied")
-    {
-        "needs_attention"
-    } else {
-        "completed"
-    };
-    ctx.emit(json!({"kind":"verification","status":verification["status"],"criteria":verification["criteria"],"review":verification["review"]}))?;
-    let mut usage = ctx.app.store.run(&ctx.rid)?["usage"].clone();
-    if let Ok(budget) = ctx.budget.lock() {
-        usage["budget_used_tokens"] = json!(budget.used);
-    }
-    ctx.app.store.usage(&ctx.rid, &usage)?;
-    ctx.checkpoint().await?;
-    ensure!(!ctx.cancel.is_cancelled(), "任务已取消");
-    finalize_with_delivery(&ctx,status,&text,json!({"checks":progress.passed_checks,"thread_id":ctx.request.thread_id,"elapsed_ms":ctx.started.elapsed().as_millis()})).await?;
-    ctx.app.runtime.changed.notify_waiters();
-    Ok(())
+            .is_some_and(|g| matches!(g["status"].as_str(), Some("active" | "blocked" | "paused"))))
 }
+
+fn budget_can_close(ctx: &RunContext) -> Result<bool> {
+    if !ctx
+        .budget
+        .lock()
+        .is_ok_and(|b| b.main_request_denied && !b.user_cancelled)
+        || ctx.request.operation.is_some()
+        || ctx.request.review
+        || unfinished_work(ctx)?
+        || ctx.app.store.entity("review_enabled", &ctx.rid)? == Some(json!(true))
+        || ctx.capabilities["hooks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|h| h["enabled"] == true && h["trusted"] == true)
+    {
+        return Ok(false);
+    }
+    let calls = ctx.app.store.calls(&ctx.rid)?;
+    Ok(calls.iter().all(|c| {
+        c["phase"] == "finished"
+            && c["arguments"]["run_in_background"] != true
+            && c["result"]["_approval_required"] != true
+            && matches!(
+                c["name"].as_str(),
+                Some(
+                    "run_code"
+                        | "run_js"
+                        | "list_files"
+                        | "read_file"
+                        | "glob"
+                        | "grep"
+                        | "search_files"
+                        | "artifact_open"
+                        | "artifact_edit"
+                        | "create_presentation"
+                        | "apply_patch"
+                        | "move_file"
+                        | "delete_file"
+                        | "run_command"
+                        | "run_tests"
+                        | "run_diagnostics"
+                        | "set_acceptance"
+                        | "todo_read"
+                        | "todo_write"
+                        | "update_plan"
+                        | "git_status"
+                        | "git_diff"
+                        | "git_log"
+                        | "read_run_evidence"
+                        | "skill"
+                )
+            )
+    }) && !ctx
+        .app
+        .store
+        .entities("user_input")?
+        .iter()
+        .any(|i| i["base_run_id"] == ctx.rid && i["mode"] != "queue" && i["status"] != "rejected"))
+}
+pub(super) fn unresolved_required<'a>(progress: &'a Progress, delivery: &Value) -> Vec<&'a str> {
+    let complete = delivery["verification"]["covers_changes"] == true;
+    let recovered = delivery["verification"]["superseded_failures"].as_array();
+    progress
+        .failures
+        .difference(&progress.probe_failures)
+        .map(String::as_str)
+        .filter(|key| !complete || !recovered.is_some_and(|rows| rows.iter().any(|v| v == *key)))
+        .collect()
+}
+
 async fn finalize_with_delivery(
     ctx: &Arc<RunContext>,
     status: &str,
     text: &str,
     mut event: Value,
 ) -> Result<Value> {
-    let delivery = crate::deliveries::finish(ctx).await;
+    let mut delivery = crate::deliveries::finish(ctx).await;
+    let progress = ctx.progress.lock().await.clone();
+    if delivery["verification"]["source"] == "tool"
+        && json!(progress.delivery_check) != delivery["verification"]["versions"]
+    {
+        delivery["verification"]["status"] = json!("unverified");
+        delivery["verification"]["covers_changes"] = json!(false);
+        ctx.app
+            .store
+            .put("run_delivery", &ctx.rid, delivery.clone())?;
+    }
+    let complete_scope = delivery["verification"]["covers_changes"] == true;
+    let required_failures = unresolved_required(&progress, &delivery).len();
+    let mut status = status;
+    let mut text = text.to_owned();
+    if status == "completed"
+        && (required_failures > 0
+            || ((progress.blocked() || progress.changed_after_delivery_check) && !complete_scope)
+            || (progress.delivery_check.is_some()
+                && delivery["verification"]["status"] != "verified"))
+    {
+        status = "needs_attention";
+        if complete_scope && required_failures > 0 {
+            text.push_str(&format!("\n\n交付文件的校验已通过。另有 {required_failures} 项检查或操作仍未通过，请在运行记录中核对。"));
+        } else {
+            text.push_str(if required_failures > 0 {
+                "\n\n尚有未通过的检查或操作，请核对运行记录。"
+            } else if progress.delivery_check.is_some()
+                && delivery["verification"]["status"] != "verified"
+            {
+                "\n\n交付文件的最终校验未通过或版本已改变，需要重新校验。"
+            } else {
+                "\n\n现有交付校验未覆盖本轮的全部文件变更或待核对操作。"
+            });
+        }
+    }
+    if status == "paused"
+        && text == crate::gateway::MODEL_BUDGET_EXHAUSTED
+        && complete_scope
+        && progress.unknown.is_empty()
+        && required_failures == 0
+        && budget_can_close(ctx).unwrap_or(false)
+    {
+        let verified = acceptance(
+            &ctx.root,
+            &ctx.app.data,
+            &ctx.criteria.lock().await,
+            &progress,
+        );
+        if matches!(
+            verified["status"].as_str(),
+            Some("verified" | "not_requested")
+        ) {
+            status = "completed";
+            let paths = delivery["files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|f| f["path"].as_str())
+                .collect::<Vec<_>>();
+            text = format!(
+                "已完成并校验交付文件：{}。校验后的模型总结因预算结束。",
+                paths.join("、")
+            );
+            event["verification"] = verified;
+        }
+    }
+    if let Some(mut verification) = event.get("verification").cloned() {
+        if delivery["verification"]["status"] == "verified"
+            && verification["status"] == "not_requested"
+        {
+            verification["status"] = json!("verified");
+        } else if progress.delivery_check.is_some()
+            && delivery["verification"]["status"] != "verified"
+            && verification["status"] != "failed"
+        {
+            verification["status"] = json!("unverified");
+        }
+        verification["kind"] = json!("verification");
+        verification["delivery"] = delivery["verification"].clone();
+        ctx.emit(verification.clone())?;
+        event["verification"] = verification;
+    }
+    if event.get("stop_reason").is_some() && status != "completed" {
+        let _ = ctx.emit(json!({"kind":"error","message":text}));
+    }
     event["files"] = json!(
         delivery["files"]
             .as_array()
@@ -939,7 +1158,12 @@ async fn finalize_with_delivery(
             .collect::<Vec<_>>()
     );
     event["delivery"] = delivery;
-    ctx.app.store.finalize(&ctx.rid, status, text, event)
+    let terminal = ctx.app.store.finalize(&ctx.rid, status, &text, event)?;
+    ctx.app
+        .runtime
+        .events
+        .publish_run_event(&ctx.rid, terminal.clone());
+    Ok(terminal)
 }
 #[cfg(not(feature = "app-server"))]
 async fn missing_kernel() -> Result<String> {
@@ -954,3 +1178,6 @@ pub(crate) async fn steer(
 ) -> Result<bool> {
     app_server::steer(ctx, text, attachments).await
 }
+
+#[cfg(test)]
+mod closure_replay;

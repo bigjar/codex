@@ -11,7 +11,7 @@ const {waitProject}=require('./ui-navigation.cjs')
  try{
   const plugin=await api('integrations/plugins/mcp','POST',{name:'互动验证服务',transport:'http',url})
   const p=await browser.newPage({viewport:{width:1440,height:1000}}),errors=[];p.setDefaultTimeout(20000);p.on('pageerror',e=>errors.push(String(e)));p.on('console',m=>{if(m.type()==='error'&&!m.text().includes('Content Security Policy'))console.error('browser:',m.text())})
-  await p.goto(base,{waitUntil:'networkidle'});await p.getByRole('button',{name:'打开项目文件夹',exact:true}).click();await p.getByLabel('文件夹绝对路径').fill(root);await p.getByRole('dialog').getByRole('button',{name:'打开项目',exact:true}).click();await waitProject(p,path.basename(root))
+  await p.goto(base,{waitUntil:'networkidle'});await p.getByRole('button',{name:'打开项目文件夹',exact:true}).click();await require('./ui-navigation.cjs').addProjectFolder(p,root);await p.getByRole('dialog').getByRole('button',{name:'创建项目',exact:true}).click();await waitProject(p,path.basename(root))
   await useNativeTools(p)
   await p.getByLabel('描述你想完成的任务').fill('MCP_APPS_TEST');await p.getByRole('button',{name:'发送任务',exact:true}).click();await p.getByRole('button',{name:'批准一次',exact:true}).click()
   const panel=p.getByRole('region',{name:'插件 App',exact:true}),outer=p.frameLocator('iframe[title="MCP App隔离视图"]'),view=outer.frameLocator('iframe[title="MCP App内容"]')

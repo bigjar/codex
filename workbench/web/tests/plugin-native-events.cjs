@@ -10,7 +10,7 @@ const {waitProject}=require('./ui-navigation.cjs')
  const browser=await chromium.launch({headless:true,...(process.env.CHROME_PATH?{executablePath:process.env.CHROME_PATH}:{})}),page=await browser.newPage({viewport:{width:1440,height:1000}});page.setDefaultTimeout(25000)
  const errors=[];page.on('pageerror',e=>errors.push(String(e)));let plugin,project
  try{
-  await page.goto(base,{waitUntil:'networkidle'});await page.getByRole('button',{name:'打开项目文件夹',exact:true}).click();await page.getByLabel('文件夹绝对路径').fill(root);await page.getByRole('dialog').getByRole('button',{name:'打开项目',exact:true}).click();await waitProject(page,path.basename(root));project=(await api('runtime/projects')).projects.find(p=>p.path===fs.realpathSync(root)).id
+  await page.goto(base,{waitUntil:'networkidle'});await page.getByRole('button',{name:'打开项目文件夹',exact:true}).click();await require('./ui-navigation.cjs').addProjectFolder(page,root);await page.getByRole('dialog').getByRole('button',{name:'创建项目',exact:true}).click();await waitProject(page,path.basename(root));project=(await api('runtime/projects')).projects.find(p=>p.path===fs.realpathSync(root)).id
   plugin=await api('integrations/plugins','POST',{manifest:{id:'native-hooks-fixture',name:'Native Fixture',version:'1',connector:false,skills:[]}})
   const handler=(mode='normal',timeout=30,background=false)=>({type:'command',command:'node native.cjs '+mode,timeout,...(background?{async:true}:{})})
   const defs=(events,mode='normal',timeout=30,background=false)=>Object.fromEntries(events.map(event=>[event,[{hooks:[handler(mode,timeout,background)]}]]))

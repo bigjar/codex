@@ -1,5 +1,27 @@
 # 验证入口
 
+代码收尾在 `codex-rs` 下运行 `cargo test --locked -p codex-workbench --lib deliveries` 及 `cargo test --locked -p codex-workbench --test run_budgets`。覆盖同文件不同断言、验证脚本内容变化、Python 语法补验、临时脚本清理，以及官方 app-server 在原会话内请求一次补验的正反例。历史回放入口见 `workbench/src/runtime/closure_replay.rs`，需提供冻结的原始/最终工作区、调用及其开始结束事件。回放核对宿主结算，真实模型另起工作区执行并用独立业务测试评分。
+
+代码任务长文件与执行提示在 `codex-rs` 运行 `cargo test --locked -p codex-workbench --test contracts code_tools_locate_patch_and_restore_large_sources_by_version`、`cargo test --locked -p codex-workbench --lib policy::tests` 和 `cargo test --locked -p codex-workbench --test run_budgets ptc_guidance`。分别覆盖大文件定位、整文件版本冲突和恢复，以及同一批读取、缺依赖诊断到下一模型回合的传递。
+
+按文件验收使用 `cargo test --locked -p codex-workbench --test deliveries` 和仓库根目录的 `SHELL=/bin/sh node workbench/web/tests/run.cjs file-delivery delivery-checks`。浏览器检查交付文件、输入检查和任务级错误分别显示，单项重验可持久化，已验证版本可按摘要打开。复测原任务时分别记录宿主终态、文件摘要与独立业务结果。
+
+交付收尾的定向回归在 `codex-rs` 运行 `cargo test --locked -p codex-workbench --lib office_attempts`、`cargo test --locked -p codex-workbench --test run_budgets --test deliveries`。macOS 命令环境用 `cargo test --locked -p codex-workbench --test contracts workspace_commands_can_use_installed_toolchains_and_private_scratch` 覆盖 Git、已安装的 Python/Node 及临时目录的生命周期。原生 PPT 表格使用 `cargo test --locked -p codex-workbench-artifacts office_table_check` 和 `cargo test --locked -p codex-workbench --test artifact_model_tools`。真实模型复测应分开记录文件内容、宿主终态及实际渲染结果。
+
+在 `codex-rs` 运行 `cargo test --locked -p codex-workbench --test artifact_model_tools` 可验证内置 PowerPoint 创建入口、可编辑中文和特殊字符、多页顺序、重名保护、只读目录与撤销。聊天交付另用 `SHELL=/bin/sh node workbench/web/tests/run.cjs file-delivery` 验证预览下载。真实模型从 CSV 制稿与同会话另存修订版需单独验收金额、页数及原件保留。
+
+输入预测使用 `cargo test --locked -p codex-workbench --lib composer_predictions::tests`（`codex-rs`）和 `SHELL=/bin/sh node workbench/web/tests/run.cjs local-completion`。本地假模型验证默认开启、显式关闭、对话上下文、轮次绑定、过期结果与收据重放。预测夹具在 128 tokens 的预算内模拟推理用完额度，返回 `length` 和空正文。浏览器通过默认设置验证真实轮次完成后未聚焦时的空输入框灰字、输入法组字、Tab 接受后继续编辑及运行数量。
+
+PPTX 演示画布使用 `SHELL=/bin/sh node workbench/web/tests/run.cjs artifact-objects artifact-groups file-delivery file-panel artifact-shared-session`，覆盖带 UTF-8 BOM 的 OOXML、顶部工具栏、左侧页标和方向键、画布滚轮翻页及放大平移、适应窗口和缩放、全屏、页引用及现有对象保存。Rust 侧运行 `cargo test --locked -p codex-workbench --test artifact_objects --test artifacts --test artifact_sessions -j2`。
+
+文件分栏与 Markdown 文档布局使用 `SHELL=/bin/sh node workbench/web/tests/run.cjs file-panel conversation-fidelity header-context shell-split shell-regions file-delivery theme-alignment markdown mermaid`。检查聊天标题和文件标签在同一行且分隔线相接，标签和工具按钮排除原生窗口拖动，HTML 与 Markdown 鼠标/键盘切换、预览状态和草稿保留，正文默认占满文件面板，文件树可重新展开，源码跳转、宽表滚动、代码语言标签、聊天代码复制与换行及日期中的单波浪号正常，变更卡默认展示前三项并保留逐文件差异和继续展开。
+
+文件默认预览使用 `node workbench/web/tests/run.cjs artifact-objects artifact-groups file-panel file-delivery artifacts artifact-viewer artifact-drafts artifact-shared-session`，通过 `WORKBENCH_BIN` 指向本次构建的内核。真实宿主和 Chromium 验证 XLSX 原始列宽、跨行列滚动、视口内挂载、底部工作表切换、菜单内编辑、PPTX 默认幻灯片和 Markdown 正文/源码切换、HTML 全高沙箱预览和源码切换后的网页状态，并回归文件交付及产物保存。Rust 侧在 `codex-rs` 运行 `cargo test --locked -p codex-workbench --test artifacts --test artifact_objects --test artifact_sessions -j2`。
+
+2026-11-04全局搜索浮层：默认Web地图加入 `command-search`，定向使用 `SHELL=/bin/sh node tests/run.cjs command-search sidebar-layout ui-unification ux-alignment project-dialog project-environments project-permissions`（web目录）。新组经真实隔离宿主与本地假模型验证正文、文件名/内容、跨项目位置和实际编辑器打开、快捷操作转创建项目、Tab/ShiftTab/F6/方向键/Enter/Escape、焦点和外点、迟到请求/错误、深浅主题及390px；`COMMAND_SEARCH_SCREENSHOTS`保存合成截图。侧栏测试改为验证搜索不会展开/筛选原列表，保留历史/排序/分页断言。权限回归在完整矩阵创建多于5个项目时，先用真实“展开显示”入口找到目标项目，再切换权限；原迟到回执和持久化断言保留。App与编辑器打开顺序改变要求最终统一构建、完整Web、Desktop默认及同一候选/安装路径的专项，不重复未变的Rust全套。实际结果见[交付记录](../analysis/search-release-20261104/report.md)。
+
+2026-11-04创建项目弹窗：在 `workbench/web` 运行 `npm run build` 和 `SHELL=/bin/sh node tests/run.cjs project-dialog project-environments project-menu project-permissions`。默认Web地图加入 `project-dialog`，用隔离真实宿主验证520×328空态、名称保存/重载、已有名称保留、目录选择取消、手填路径、多目录去重/主目录/重新确认、错误可恢复、移除、焦点/Escape，以及390px和浅色布局。`PROJECT_DIALOG_SCREENSHOT_DIR=/绝对路径`保存生产界面截图。其余浏览器用例共用 `addProjectFolder` 展开路径入口，原业务断言保留。桌面 `node tests/electron.cjs` 经真实Electron目录选择桥验证列表和默认名称。只改前端及测试入口，不重复Rust全套；这些检查不证明已安装应用更新。原版静态证据与本次范围见[对照记录](../analysis/project-dialog-20261104/report.md)。
+
 2026-11-04用户提问卡片：在 `workbench/web` 运行 `npm run build && node tests/user-question-card.cjs`。独立测试使用真实React组件、受控深浅主题和合成请求，验证编号/方向键选择、明确提交、原始回答内容、多题保留、自定义回答、busy/新请求重置，以及320/430px长内容滚动和底部操作可见；`SCREENSHOT_DIR`可保存截图。测试不连接模型或读取用户资料。纯前端变更无需完整Rust/Desktop回归；构建和组件测试不能替代安装包验收。
 
 ## 项目权限持久化（2026-11-04）
@@ -8,7 +30,7 @@
 
 Web默认地图新增`project-permissions`；`node tests/run.cjs project-permissions permissions thread-menu project-environments`使用生产界面、真实隔离宿主与本地假模型，覆盖取消/批准、新聊天实际完全访问执行、刷新/空浏览器上下文恢复、已有同源窗口同步、迟到列表与保存回执隔离、项目切换、只读及降级持久化、失败保存保留旧值。`permissions`在需要受限模式的用例中明确切回请求批准，不再依赖新聊天隐式重置。`interactive-tasks`的新聊天直接校验继承只读及实际请求模式，保留队列、并行聊天、恢复和草稿原断言。此测试不连接真实模型或修改用户资料；宿主重启由Rust冷恢复用例独立证明。跨授权持久化边界需默认Rust/Web、Desktop、Clippy/no-default/格式和上游边界检查；构建不等于实际安装包已更新。此次全量回归发现主题窄屏检查可能采样侧栏切换的中间帧；该检查等待响应式收起和两帧布局后取样，原无溢出、不重叠及边界断言保持不变。
 
-2026-11-04侧栏活动聊天排序：`cd workbench/web && npm run build && node tests/run.cjs sidebar-layout thread-actions ux-alignment`。`sidebar-layout`新增合成API用例，验证运行中/等待输入在分页前优先、后台聊天不依赖当前选中项、最近/分区/置顶及手动顺序、轮询开始/结束后的排序恢复。纯前端排序修复采用构建和聚焦浏览器回归；不要求Rust或Desktop全套，不代表安装包已更新。
+2026-11-04侧栏更新时间排序：`cd workbench/web && npm run build && node tests/run.cjs sidebar-layout thread-menu thread-actions ux-alignment`。`sidebar-layout`使用乱序合成API验证更新时间倒排、选中/运行/等待状态不提升排序、最近/分区/置顶及手动顺序、轮询收到真实更新时间变化后重排；`thread-menu`用真实隔离宿主验证打开及标读前后更新时间和顺序不变。纯前端排序修复采用构建和聚焦浏览器回归；上述检查本身不要求Rust或Desktop全套，也不能证明安装包已更新。后续实际交付另完成统一打包、Desktop默认检查和候选/安装路径的 `analysis/sidebar-sort-20261104/packaged-sidebar.cjs` 专项；以 `DESKTOP_EXECUTABLE` 指定真实包、`SIDEBAR_PACKAGE_LABEL`区分证据。专项采用临时合成资料，不提交模型任务；刷新只验证排序，不假定首次接入的默认initialThread。安装和数据保留证据见[本轮记录](../analysis/sidebar-sort-20261104/report.md)。
 
 `DESKTOP_PROJECT_PERMISSIONS_ASSERT=1 WORKBENCH_BIN=/绝对路径/固定内核 npm --prefix workbench/desktop test`在原生Electron主流程中经真实项目API确认完全访问，检查新聊天、原聊天刷新、退出时旧内核死亡及相同临时资料的新进程重启后恢复；保留原临时设备授权过期/始终许可及撤销断言。对签名包使用同一标志和`DESKTOP_EXECUTABLE=/绝对路径/包内可执行程序 DESKTOP_TEST_MINIMAL_PATH=1 node workbench/desktop/tests/electron.cjs`，不运行原用户资料。全量Web的`artifact-rich-viewer`另要求`WORKBENCH_TEST_ARTIFACT_PDF`指向本机LibreOffice实际转换的两页合成PDF；缺失夹具不能计为通过。
 
@@ -68,6 +90,8 @@ Web默认矩阵增加`theme-alignment`至76组。该组使用生产构建、隔�
 `cargo test -p codex-workbench --test run_budgets -- --test-threads=1`以真实宿主/官方app-server和本地假模型验证：66次重复工具调用、67次模型请求可完成；前序650轮/停滞标志不会进入新运行或恢复；用量重新计费、未知副作用保留、旧检查通过标记重验、明确Token/时间上限仍暂停。`embedded`沿用子智能体并发共享预算、取消、供应商限流和上下文溢出覆盖。默认0时长合同影响审批、Node/JS及hooks，因此本轮同时运行Workbench默认、Web状态/相关UI和Desktop/实际包门禁，不能只用版本构建代替。
 
 可用`WORKBENCH_BUDGET_TEST_BIN=/绝对路径/codex-workbench`把同一run_budgets回归指向实际包内二进制。Node原生持久化ignored用例另将运行起点设为一小时前、总时限为0，验证保留单元超时且不再受旧1800秒总时限影响。
+
+`run_budgets` 的文件交付回归通过普通工具调用写入和读回文件，分别覆盖总结前 Token 耗尽、必需检查失败、文件变更和人工验收。用返回的终态和实际文件版本共同断言结果。
 Web状态默认增加`stream-budget.test.cjs`，以实际提交函数和合成fetch验证历史1800秒不会进入新消息，而当前明确选择的Token预算保留。
 
 `node workbench/analysis/budget-parity-20261102/probe-original.cjs`仅调用固定原版CLI、临时HOME/CODEX_HOME和本地假Responses服务，要求67次请求、66次相同动态工具调用后完成；不连接用户账号或真实模型。REA静态成员、原版身份、记录限制及实际通过范围见[对照报告](../analysis/budget-parity-20261102/report.md)。
@@ -106,6 +130,7 @@ commentary中断不冒充答案、继续任务后旧final回归过程、答复�
 Web默认地图仍73组；定向使用`SHELL=/bin/sh node tests/run.cjs conversation-segments run-details run-failure-details file-delivery markdown mermaid`。
 前3组分别验证活动组及原始命令两层展开、final首个delta自动折叠、手动选择跨live/history及重载默认、
 流式DOM身份/滚动/窄屏、耗时/逐轮隔离/旧记录，以及有无终态trace的失败、取消、无终态连接中断。
+`run-details`验证诊断用量兼容新旧字段、真实零值、缺失值与估算标记；`control-tools`通过真实宿主和本地假模型验证运行中及刷新后的用量显示。
 `plugin-lifecycle`只在原有用时入口后增加“运行诊断”展开，保留Hook验收和无重放断言。
 后台HookJobs、提问/审批/表单保持折叠区外，原异步Hook与交互测试不放宽。
 `ACTIVITY_SCREENSHOT_PATH`及`COMPLETED_SCREENSHOT_PATH`可保存合成运行区/完成区截图。
@@ -129,6 +154,10 @@ REA原版静态证据、实际门禁和安装记录见[实施报告](../analysis
 默认Web地图加入`file-delivery`；可用`SHELL=/bin/sh node tests/run.cjs file-delivery markdown mermaid`
 定向验证：真实Rust/假模型通过命令生成最小PPT，正文只写文件名仍有卡片，实际点击
 预览、下载原始字节、刷新重开、旧消息回退入口、源代码行号、外链和删除后拒绝。
+同一用例验证旧回复里的裸文件名和 Markdown 链接在附加 `output` 目录前拒绝，登记后打开真实 PPT 预览。
+`deliveries` 覆盖只查授权目录顶层、同名拒绝、指定完整路径、符号链接拒绝和移除目录后拒绝。
+原版 Codex 26.1103.60933 的 Markdown 本地链接、工作目录传递与侧栏打开逻辑对照 REA
+`ev_e8c38f086b3c25e69fdebeaa2d47d4b105d96af506c9637fce3b8710d3c91450`，该证据为安装包静态分析。
 `FILE_DELIVERY_SCREENSHOT_PATH=/absolute/path.png`保存合成项目截图；不使用用户文件。
 
 `--test workflows`的NDJSON测试读取器按完整行解码，新增每个字节断点下的中文事件回归，
@@ -344,7 +373,7 @@ npm test
 | 风险 | 最小检查 |
 | --- | --- |
 | 附件快照/范围/草稿/首发/steer/队列/历史预览 | `cargo test --locked -p codex-workbench --test attachments --test attachments_e2e --test interactive --test host_contracts -j 2`；Web构建后 `node tests/run.cjs attachments interactive-tasks`；跨层交付跑完整 `verify.sh` |
-| 文件、PTC、MCP、权限和证据 | `cargo test --locked -p codex-workbench --test contracts`；仅 PTC 声明/错误提示回归可加过滤 `ptc_`，覆盖 Unicode 8000/8001 字符与 schema 一致性、顶层语句/节点/调用上限、截图中的错误格式与修正后真实写入、非法参数数量在执行前拒绝、错误不回显超长文档。测试只使用临时工作区，无真实模型调用。 |
+| 文件、PTC、MCP、权限和证据 | `cargo test --locked -p codex-workbench --test contracts`；仅 PTC 声明/错误提示回归可加过滤 `ptc_`，覆盖 Unicode 8000/8001 字符与 schema 一致性、顶层语句/节点/调用上限、循环在读文件前拒绝且按报错示例并发读回、`open()` 拒绝并提示通过命令工具运行脚本、错误格式与修正后真实写入、非法参数数量在执行前拒绝、错误不回显超长文档。测试只使用临时工作区，无真实模型调用。 |
 | 文件/命令官方执行器、版本/恢复、沙箱、服务生命周期、审批与预算 | `cargo test --locked -p codex-workbench --lib --test contracts --test host_contracts --test skills --test embedded -j 2 -- --test-threads=2` |
 | API、插件配置、项目、worktree | `cargo test -p codex-workbench --test host_contracts` |
 | Skills 官方发现/解析、项目隔离、启停和 native/PTC 留证 | `cargo test --locked -p codex-workbench --test skills --test contracts --test host_contracts --test embedded --lib -j 2 -- --test-threads=2` |
@@ -540,6 +569,11 @@ Rust 测试使用临时工作区和本地假 Chat/MCP 服务。embedded 测试�
 及终态保存；测试不调用真实模型。对话左侧刻度滚动条验证无溢出时隐藏、无原生
 滚动条占位、不遮挡正文、拖动/滚轮/Home/End/PageDown 定位，以及移动端缩放后的定位。
 
+`run-details` 验证无新事件时可见的处理耗时仍每秒更新；`conversation-segments` 验证工具执行时计时可见、
+最终正文开始后耗时在流式更新、终态和刷新时保持一致，以及大段文字在同一段落内分帧显示。
+对照安装版 Codex 26.1103.60933 的 `XSEO` 计时组件和 `nN` 文本队列，REA 证据
+`ev_a1daecc76e856d60656af3b819abce4f678673e8aa114d4becbb1aa50e85492e` 为安装包静态分析。
+
 `browser-panel` 使用实际 Rust host、自建 Node 服务和真实 Chromium，验证 JPEG
 画面、缩放坐标点击、中文/Enter 提交、本页面续用、项目绑定、非法 URL、关闭/重开
 面板停止和恢复轮询、移动布局。service 用例另验证预览不改变模型 revision，
@@ -557,9 +591,10 @@ service 验证 `/finish` 保留空闲现场、拒绝结束运行的新调用，�
 
 desktop 的 Node unit 覆盖入口参数、应用/外部 URL 边界、配置权限、越界/软链接
 拒绝、协议来源和 NDJSON 代理。electron.cjs 启动真实 Electron 与 Rust，在临时
-目录和本地流式假 Chat 服务上验证鉴权、renderer 无 Node、preload 白名单、目录
+目录和本地假 Chat 服务上验证鉴权、renderer 无 Node、preload 白名单、目录
 选择 IPC（对原生 dialog 返回值作 fixture 注入）、流式任务、Electron 自带 Node
 运行浏览器并实际提交中文、窗口隐藏、退出清理、重启后固定 origin/聊天恢复。
+假服务为输入预测返回非流式 JSON，为主聊天返回 SSE，并分别核对请求的 `stream` 标志。
 可设置 DESKTOP_EXECUTABLE 指向打包 .app 的 executable 复跑同一检查；
 DESKTOP_SCREENSHOT_PATH 保存实际窗口内容截图。桌面测试会创建原生窗口，仅在
 有图形会话的 macOS arm64 上验证；完整 verify.sh 在该平台包含桌面检查。
@@ -611,6 +646,21 @@ ad-hoc codesign 深度校验；清理 staging 后再次检查。未运行上游�
 这些测试不调用收费服务；上游内核源码保持不变，未跑上游整个测试全集。
 
 ## Git 来源与终端 Agent 上下文
+
+0.6.16变更界面新增 `SHELL=/bin/sh node tests/run.cjs review-parity`：真实Git暂存/取消、
+还原/删除确认、分支/提交及意见刷新、右侧树/250px/30px/键盘/模糊过滤/跳转文件、
+800px自动布局/显式布局、全文上下文20行展开、严格128/129文件导航、失败重试、
+迟到响应跨项目隔离及430px浅色。截图使用`REVIEW_PARITY_SCREENSHOT_DIR`。
+状态测试增加`review-diff.test.cjs`和`review-imports.test.cjs`，验证hunk内伪文件头、
+零范围/无末尾换行、词差异/长行与真实AST导入块和意见锚点保留。
+
+后端聚焦：`SHELL=/bin/sh cargo test --locked -p codex-workbench --no-default-features
+--test developer_panels changes_surface_`覆盖授权仓库/非Git/init、三侧统计/全文、
+块与整文件还原/外部index锁/过期/特殊文件、生成属性/媒体Magic及working分支兼容；
+`--test contracts git_review_tools_read_authorized_secondary_sources_and_reject_foreign_or_revoked_scopes`
+走真实native/PTC入口覆盖附加仓库、撤销/外项目/外聊天/子agent拒绝。
+现有Git/Forge/Electron测试经真实菜单打开次级连接弹窗，保留HTTP、索引、意见、
+回执和不重放断言；测试所需Shell明确使用`/bin/sh`。
 
 - `cargo test -p codex-workbench --lib --test developer_panels --test review_context_e2e`：
   真 Git 两处独立块逐块暂存/取消、其他已暂存文件/工作文件保留、已有索引锁不删、
@@ -786,8 +836,9 @@ shell-lifecycle developer-panels plugin-picker` 验证现代首页/任务/插件
 侧栏拖宽/持久化/Home/End/双击重置及低于145px折叠。文件/评审测试统一使用顶栏
 新增内容标签菜单；保留真实 API、草稿、冲突、PTY、Git 和管理操作断言。
 终端拖动到原始120px时仍保留160px最小高度，低于80px才收起。
-Desktop Electron 检查 macOS 原生窗口按钮位置(16,15)、顶栏位于0且高44px、侧栏
-按钮可命中；模型设置刷新后以草稿读取完成作为发送前置，失败输出隔离fixture诊断。
+窗口顶栏用 `SHELL=/bin/sh node workbench/web/tests/run.cjs navigation header-context file-panel ui-unification shell-split shell-regions theme-alignment` 检查历史往返、内容面板恢复、共享顶栏底色及分屏、窄屏和主题。签名桌面包用 macOS 系统鼠标验证后退、前进、侧栏、面板和文件标签。Desktop Electron 检查原生窗口按钮位置(16,15)和44px顶栏。
+
+新标签页用 `SHELL=/bin/sh node workbench/web/tests/run.cjs header-context browser-media ui-unification shell-split shell-regions` 验证首次打开、加号新建、标签切换、收起与恢复、工具菜单键盘交互、提交前无浏览器请求，以及真实站点导航、已有网页保留和浏览记录推荐。分屏内替换新标签页使用 `npm --prefix workbench/web run test:state` 验证。
 
 - Web：`npm run build`；`node --experimental-strip-types --test tests/shell-state.test.cjs`
   覆盖持久状态格式、非法/原型类型、重复归属、作用域、选择回退、合法停靠和顺序。

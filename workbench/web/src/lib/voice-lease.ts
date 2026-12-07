@@ -6,7 +6,33 @@ let held:VoiceLease|undefined,view:VoiceLease|undefined,timer:ReturnType<typeof 
 function publish(value?:VoiceLease){view=value?.status==='released'?undefined:value;for(const listener of listeners)listener()}
 async function api(body?:unknown){const response=await fetch('/api/runtime/voice-lease',{...(body?{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}:{}),cache:'no-store',signal:AbortSignal.timeout(3000)});const value=await response.json();if(!response.ok)throw Error(value.detail||'语音所有权核对失败');return value as {acquired?:boolean;lease?:VoiceLease}}
 export async function refreshVoiceLease(){const value=await api();publish(value.lease);return value.lease}
-export function useVoiceLease(){const [value,setValue]=useState(view);useEffect(()=>{const listener=()=>setValue(view);listeners.add(listener);void refreshVoiceLease().catch(()=>{});if(!poll)poll=setInterval(()=>void refreshVoiceLease().catch(()=>{}),2000);return()=>{listeners.delete(listener);if(!listeners.size){clearInterval(poll);poll=undefined}}},[]);return value}
+export function useVoiceLease() {
+  const [value, setValue] = useState(view)
+  useEffect(() => {
+    const listener = () => setValue(view)
+    const sync = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      void refreshVoiceLease().catch(() => {})
+    }
+    listeners.add(listener)
+    sync()
+    if (!poll) poll = setInterval(sync, 2000)
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', sync)
+    }
+    return () => {
+      listeners.delete(listener)
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', sync)
+      }
+      if (!listeners.size) {
+        clearInterval(poll)
+        poll = undefined
+      }
+    }
+  }, [])
+  return value
+}
 export async function acquireVoiceLease(scope:VoiceScope,onLost:()=>Promise<void>,purpose?:'dictation'){
  if(releasing)await releasing
  if(held||acquiring)throw Error('麦克风正在使用中，请先结束当前语音输入或会话')

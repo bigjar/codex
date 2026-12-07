@@ -1,16 +1,19 @@
 import {useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode} from 'react'
 import {createPortal} from 'react-dom'
-import {X} from 'lucide-react'
+import {ChevronRight,X} from 'lucide-react'
 
 const openedEvent = 'nexus:surface-opened'
 
-export type MenuAction = {id: string; label: string; detail?: string; icon?: ReactNode; disabled?: boolean; checked?: boolean; separator?: boolean; onSelect: () => void}
+export type MenuAction = {id: string; label: string; detail?: string; icon?: ReactNode; disabled?: boolean; checked?: boolean; type?:'checkbox'|'radio'; separator?: boolean; submenu?:MenuAction[]; onSelect: () => void}
 
 /** One anchored menu, with the same keyboard and dismissal behavior everywhere. */
 export function ActionMenu({label, children, actions, className = '', disabled = false}: {label: string; children: ReactNode; actions: MenuAction[]; className?: string; disabled?: boolean}) {
   const id = useId(), [open, setOpen] = useState(false), [position, setPosition] = useState({top: 0, left: 0})
   const trigger = useRef<HTMLButtonElement>(null), menu = useRef<HTMLDivElement>(null)
-  const close = (restore = false) => {setOpen(false); if (restore) trigger.current?.focus({preventScroll: true})}
+  const [submenuId,setSubmenuId]=useState<string|null>(null),[submenuPosition,setSubmenuPosition]=useState({top:0,left:0}),submenu=useRef<HTMLDivElement>(null),submenuFocus=useRef(false),submenuOwner=useRef<HTMLButtonElement|null>(null)
+  const close = (restore = false) => {setOpen(false);setSubmenuId(null); if (restore) trigger.current?.focus({preventScroll: true})}
+  const nested=actions.find(action=>action.id===submenuId)?.submenu
+  useLayoutEffect(()=>{if(!nested||!submenu.current||!submenuOwner.current)return;const owner=submenuOwner.current.getBoundingClientRect(),bounds=submenu.current.getBoundingClientRect();setSubmenuPosition({top:Math.max(8,Math.min(owner.top,innerHeight-bounds.height-8)),left:owner.right+bounds.width+6<innerWidth?owner.right+4:Math.max(8,owner.left-bounds.width-4)});if(submenuFocus.current){submenu.current.querySelector<HTMLButtonElement>('[role^=menuitem]:not(:disabled)')?.focus();submenuFocus.current=false}},[submenuId])
   useLayoutEffect(() => {
     if (!open) return
     const place = () => {
@@ -26,7 +29,7 @@ export function ActionMenu({label, children, actions, className = '', disabled =
     if (!open) return
     window.dispatchEvent(new CustomEvent(openedEvent, {detail: id}))
     menu.current?.querySelector<HTMLButtonElement>('[role^="menuitem"]:not(:disabled)')?.focus({preventScroll: true})
-    const outside = (event: PointerEvent) => {if (!menu.current?.contains(event.target as Node) && !trigger.current?.contains(event.target as Node)) close()}
+    const outside = (event: PointerEvent) => {if (!menu.current?.contains(event.target as Node) && !submenu.current?.contains(event.target as Node) && !trigger.current?.contains(event.target as Node)) close()}
     const other = (event: Event) => {if ((event as CustomEvent).detail !== id) close()}
     document.addEventListener('pointerdown', outside); window.addEventListener(openedEvent, other)
     return () => {document.removeEventListener('pointerdown', outside); window.removeEventListener(openedEvent, other)}
@@ -42,7 +45,8 @@ export function ActionMenu({label, children, actions, className = '', disabled =
       const items = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role^="menuitem"]:not(:disabled)')], current = items.indexOf(document.activeElement as HTMLButtonElement)
       const index = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (current + (event.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length
       items[index]?.focus()
-    }}>{actions.map(action => <div key={action.id}>{action.separator ? <div className="surface-menu-separator" role="separator"/> : null}<button type="button" role={action.checked === undefined ? 'menuitem' : 'menuitemradio'} aria-checked={action.checked} disabled={action.disabled} onClick={() => {close(true); action.onSelect()}}>{action.icon ? <span className="surface-menu-icon">{action.icon}</span> : null}<span className="surface-menu-label">{action.label}{action.detail?<small>{action.detail}</small>:null}</span>{action.checked ? <span aria-hidden="true" className="surface-menu-check">✓</span> : null}</button></div>)}</div>, document.body) : null}
+    }}>{actions.map(action => <div key={action.id}>{action.separator ? <div className="surface-menu-separator" role="separator"/> : null}<button type="button" role={action.checked === undefined ? 'menuitem' : action.type==='checkbox'?'menuitemcheckbox':'menuitemradio'} aria-checked={action.checked} disabled={action.disabled} aria-haspopup={action.submenu?'menu':undefined} aria-expanded={action.submenu?submenuId===action.id:undefined} onPointerEnter={event=>{if(action.submenu){submenuOwner.current=event.currentTarget;setSubmenuId(action.id)}}} onKeyDown={event=>{if(action.submenu&&event.key==='ArrowRight'){event.preventDefault();event.stopPropagation();submenuOwner.current=event.currentTarget;submenuFocus.current=true;setSubmenuId(action.id)}}} onClick={event => {if(action.submenu){submenuOwner.current=event.currentTarget;submenuFocus.current=true;setSubmenuId(action.id);return}close(true); action.onSelect()}}>{action.icon ? <span className="surface-menu-icon">{action.icon}</span> : null}<span className="surface-menu-label">{action.label}{action.detail?<small>{action.detail}</small>:null}</span>{action.submenu?<ChevronRight size={14}/>:action.checked ? <span aria-hidden="true" className="surface-menu-check">✓</span> : null}</button></div>)}</div>, document.body) : null}
+    {open&&nested?createPortal(<div className="surface-menu surface-submenu" role="menu" aria-label={actions.find(action=>action.id===submenuId)?.label} ref={submenu} style={submenuPosition} onKeyDown={event=>{if(event.key==='Escape'||event.key==='ArrowLeft'){event.preventDefault();event.stopPropagation();setSubmenuId(null);submenuOwner.current?.focus();return}if(event.key==='Tab'){close();return}if(['ArrowDown','ArrowUp','Home','End'].includes(event.key)){event.preventDefault();const items=[...event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')],at=items.indexOf(document.activeElement as HTMLButtonElement);items[event.key==='Home'?0:event.key==='End'?items.length-1:(at+(event.key==='ArrowUp'?-1:1)+items.length)%items.length]?.focus()}}}>{nested.map(action=><button key={action.id} type="button" role={action.checked===undefined?'menuitem':'menuitemradio'} aria-checked={action.checked} disabled={action.disabled} onClick={()=>{close(true);action.onSelect()}}><span className="surface-menu-label">{action.label}{action.detail?<small>{action.detail}</small>:null}</span>{action.checked?<span className="surface-menu-check">✓</span>:null}</button>)}</div>,document.body):null}
   </>
 }
 

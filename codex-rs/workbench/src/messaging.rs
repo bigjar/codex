@@ -93,7 +93,7 @@ pub async fn handle(
     if method == "POST" && parts == ["resume"] {
         app.store
             .put("queue_control", id, json!({"paused":false}))?;
-        app.runtime.changed.notify_waiters();
+        app.runtime.events.publish_domain("queue_changed", Some(id));
         return listing(&app, id);
     }
     if method == "POST" && parts.is_empty() {
@@ -195,7 +195,7 @@ pub async fn handle(
                 )?;
             }
             app.store.put("user_input", key, item.clone())?;
-            app.runtime.changed.notify_waiters();
+            app.runtime.events.publish_domain("queue_changed", Some(id));
             return Ok(item);
         }
         let ctx = { app.runtime.active.lock().await.get(run_id).cloned() }
@@ -205,6 +205,11 @@ pub async fn handle(
         let outcome = crate::runtime::steer(&ctx, text, &attachments).await;
         #[cfg(not(feature = "app-server"))]
         let outcome: Result<bool> = Err(anyhow::anyhow!("当前构建无内嵌内核"));
+        if !matches!(outcome, Ok(false))
+            && let Some(receipt) = &mut ctx.progress.lock().await.delivery_check
+        {
+            receipt.clear();
+        }
         match outcome {
             Ok(true) => {
                 item["status"] = json!("accepted");
@@ -222,7 +227,7 @@ pub async fn handle(
         }
         item["revision"] = json!(item["revision"].as_u64().unwrap_or(0) + 1);
         app.store.put("user_input", key, item.clone())?;
-        app.runtime.changed.notify_waiters();
+        app.runtime.events.publish_domain("queue_changed", Some(id));
         return Ok(item);
     }
     let key = parts
@@ -389,7 +394,13 @@ pub async fn dispatch(app: &Arc<Workbench>) -> Result<()> {
 }
 pub async fn worker(app: Arc<Workbench>) {
     loop {
+        let notified = app.runtime.events.queue_notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         let _ = dispatch(&app).await;
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+        }
     }
 }

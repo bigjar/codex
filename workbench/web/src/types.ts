@@ -1,3 +1,5 @@
+import type { ExecutionMode, Permission as PermissionMode } from './generated/contracts'
+
 export type RunOptions = { model?:string|null; budget_tokens?: number | null; full_access_approved?:boolean; permission_mode?:PermissionMode; workspace_id: string; workspace?: string; workspace_source?: string; isolation: "shared" | "worktree"; review: boolean; acceptance: {description: string; kind: string; path: string; expected: string; target: string}[] }
 
 export type Thread = {
@@ -71,6 +73,7 @@ export type RunEvent = {
   run_id?: string
   diff?: string | null
   usage?: Record<string, number>
+  estimated?: boolean
   seq?: number
   at_ms?: number
   arguments?: unknown
@@ -130,17 +133,34 @@ export type FileDelivery = {
   workspace?: string
   limited?: boolean
   notice?: string
+  verification?: {status:string}
   files: {path:string;name:string;size:number;change:'created'|'modified'}[]
   changes: {path:string;kind:'created'|'modified'|'deleted';diff?:string;additions?:number;deletions?:number}[]
+}
+
+export type DeliveryChecks = {
+  run_id: string
+  blockers?: {id:string;tool:string;reason:string}[]
+  files: {path:string;role:'input'|'output';status:'verified'|'failed'|'changed'|'unverified'|'unavailable';verified_sha256?:string}[]
+  checks: {id:string;path:string;tool:'artifact_open'|'run_command'|'file_equals';status:'passed'|'failed'|'unknown';reason?:string;retryable:boolean;rechecked?:boolean}[]
 }
 
 export type ElicitationField={type:'string'|'number'|'integer'|'boolean'|'array';title?:string;description?:string;default?:unknown;enum?:string[];enumNames?:string[];oneOf?:unknown;minLength?:number;maxLength?:number;minimum?:number;maximum?:number;format?:string;minItems?:number;maxItems?:number;items?:{enum:string[];enumNames?:string[]}}
 export type ElicitationSchema={type:'object';properties:Record<string,ElicitationField>;required?:string[]}
 export type ElicitationRequest={id:string;runId:string;threadId:string;connector:{id:string;name?:string};mode:'form'|'url';message:string;schema?:ElicitationSchema;url?:string;revision:number;draft:Record<string,unknown>;expiresAt:string}
 
-export type PermissionMode = 'read-only' | 'workspace-write' | 'full-access'
-
-export type ExecutionMode = 'native' | 'ptc'
+export type {
+  ActiveRunSummaryDto,
+  ApiErrorResponseDto,
+  DiagnosticsResponseDto,
+  EventBusDiagnosticsDto,
+  ExecutionMode,
+  InspectPoolDiagnosticsDto,
+  Permission as PermissionMode,
+  ProjectPermissionPresetDto,
+  RunStatusDto,
+  StoreDiagnosticsDto,
+} from './generated/contracts'
 
 export type NodeState = 'idle' | 'running' | 'complete' | 'error'
 

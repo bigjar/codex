@@ -1,3 +1,4 @@
+const {reviewFile,reviewSource,reviewFileAction,reviewBranch,reviewCommit,reviewOptions}=require('./ui-navigation.cjs')
 const {fileAction}=require('./ui-navigation.cjs')
 const {toggleTerminal}=require('./ui-navigation.cjs')
 const {chatView}=require('./ui-navigation.cjs')
@@ -16,7 +17,7 @@ const {chromium}=require('playwright'),assert=require('node:assert/strict'),fs=r
  try{
   const page=await browser.newPage({viewport:{width:1440,height:1000}}),errors=[];page.on('pageerror',e=>errors.push(String(e)));page.setDefaultTimeout(15000)
   await page.goto(process.env.TEST_BASE_URL,{waitUntil:'networkidle'})
-  await page.getByRole('button',{name:'打开项目文件夹',exact:true}).click();await page.getByLabel('文件夹绝对路径').fill(root);await page.getByRole('dialog').getByRole('button',{name:'打开项目',exact:true}).click();await waitProject(page,path.basename(root))
+  await page.getByRole('button',{name:'打开项目文件夹',exact:true}).click();await require('./ui-navigation.cjs').addProjectFolder(page,root);await page.getByRole('dialog').getByRole('button',{name:'创建项目',exact:true}).click();await waitProject(page,path.basename(root))
   await openContent(page,'文件');await page.locator('.explorer-entry').getByText('code.ts',{exact:false}).click()
   const editor=()=>page.getByRole('textbox',{name:'编辑文件 code.ts'})
   await editor().click();await page.keyboard.press('ControlOrMeta+f');await page.locator('.cm-search input[name=search]').fill('count');await page.keyboard.press('Escape');
@@ -33,12 +34,12 @@ const {chromium}=require('playwright'),assert=require('node:assert/strict'),fs=r
   await page.locator('.explorer-entry').filter({hasText:'other.txt'}).click();fs.writeFileSync(path.join(root,'other.txt'),'换行\r\n保留\r\n');await page.getByRole('button',{name:'重新读取',exact:true}).click();await page.waitForFunction(()=>document.querySelector('.cm-content')?.textContent.includes('保留'));assert.equal(await page.getByText('未保存',{exact:true}).count(),0);await page.getByRole('button',{name:'保存 ⌘S',exact:true}).click();await page.getByRole('status').getByText('已保存',{exact:true}).waitFor();assert.equal(fs.readFileSync(path.join(root,'other.txt'),'utf8'),'换行\r\n保留\r\n');
   await fileAction(page,'新建文件');await page.getByLabel('新文件相对路径').fill('new.txt');await page.getByRole('button',{name:'创建草稿',exact:true}).click();await page.getByRole('textbox',{name:'编辑文件 new.txt'}).click();await page.keyboard.type('新文件');await page.getByRole('button',{name:'保存 ⌘S',exact:true}).click();await page.getByRole('status').getByText('已保存',{exact:true}).waitFor();assert.equal(fs.readFileSync(path.join(root,'new.txt'),'utf8'),'新文件')
   if(process.env.SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.SCREENSHOT_DIR,'file-editor.png')})
-  await openContent(page,'Git / 评审');await page.locator('.git-file').filter({hasText:'code.ts'}).click();await page.locator('.diff-line--add').getByText('+external',{exact:true}).waitFor()
-  await page.getByRole('button',{name:'评审新行 1',exact:true}).click();await page.getByLabel('行级评审意见').fill('请检查这一处改动');await page.getByRole('button',{name:'保存评审意见',exact:true}).click();await page.locator('.review-comments').getByText('请检查这一处改动',{exact:true}).waitFor()
+  await openContent(page,'Git / 评审');await page.locator('.review-tree-row').filter({hasText:'code.ts'}).click();await page.locator('.diff-line--add').getByText('external',{exact:true}).waitFor()
+  await reviewFile(page,'code.ts').getByRole('button',{name:'评审新行 1',exact:true}).click();await page.getByLabel('行级评审意见').fill('请检查这一处改动');await page.getByRole('button',{name:'保存评审意见',exact:true}).click();await page.locator('.review-comments').getByText('请检查这一处改动',{exact:true}).waitFor()
   await page.waitForFunction(()=>{const comments=document.querySelector('.review-comments');return comments&&comments.getBoundingClientRect().bottom<=innerHeight})
   if(process.env.SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.SCREENSHOT_DIR,'git-review.png')})
-  await page.getByRole('button',{name:'暂存文件',exact:true}).click();await page.locator('.git-files').getByRole('heading',{name:'已暂存',exact:true}).locator('..').getByRole('button').filter({hasText:'code.ts'}).click();await Promise.all([page.waitForResponse(response=>response.url().includes('/git/stage')&&response.request().method()==='POST'&&response.ok()),page.getByRole('button',{name:'取消暂存',exact:true}).click()]);assert.equal(git('diff','--cached'),'');assert.equal(fs.readFileSync(path.join(root,'code.ts'),'utf8'),'external\r\n')
-  await page.locator('.git-files').getByRole('heading',{name:'未暂存',exact:true}).locator('..').getByRole('button').filter({hasText:'code.ts'}).click();await page.getByRole('button',{name:'交给 Codex 审查',exact:true}).click();await page.waitForFunction(()=>document.querySelector('textarea[aria-label="描述你想完成的任务"]')?.value.includes('请审查当前工作目录'))
+  await reviewFileAction(page,'code.ts','暂存文件');await reviewSource(page,'已暂存');await page.locator('.review-tree-row[data-path="code.ts"]').click();await Promise.all([page.waitForResponse(response=>response.url().includes('/git/stage')&&response.request().method()==='POST'&&response.ok()),reviewFileAction(page,'code.ts','对文件取消暂存')]);assert.equal(git('diff','--cached'),'');assert.equal(fs.readFileSync(path.join(root,'code.ts'),'utf8'),'external\r\n')
+  await reviewSource(page,'未暂存');await page.locator('.review-tree-row[data-path="code.ts"]').click();await reviewFileAction(page,'code.ts','交给 Codex 审查');await page.waitForFunction(()=>document.querySelector('textarea[aria-label="描述你想完成的任务"]')?.value.includes('请审查当前工作目录'))
   // The shipped AppShell docks its bottom pane below the whole chat/composer area.
   assert.equal(await page.locator('.terminal-panel').count(),0)
   await toggleTerminal(page)
@@ -75,7 +76,7 @@ const {chromium}=require('playwright'),assert=require('node:assert/strict'),fs=r
   await page.locator('.xterm-helper-textarea').focus();await page.keyboard.type('sleep 20');await page.keyboard.press('Enter');await page.waitForTimeout(200);await page.keyboard.press('Control+c');await page.keyboard.type("printf '中断后成功\\n'");await page.keyboard.press('Enter');await page.waitForFunction(()=>document.querySelector('.xterm-screen')?.textContent.includes('中断后成功'))
   if(process.env.SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.SCREENSHOT_DIR,'developer-panels.png')})
   await page.getByRole('button',{name:'结束终端 Shell 2',exact:true}).click();await page.getByRole('tab',{name:'Shell 1',exact:true}).waitFor()
-  await page.setViewportSize({width:1000,height:650});await openContent(page,'Git / 评审');await page.locator('.git-file').filter({hasText:'code.ts'}).click();await page.waitForFunction(()=>{const comments=document.querySelector('.review-comments');return comments&&comments.getBoundingClientRect().bottom<=innerHeight});
+  await page.setViewportSize({width:1000,height:650});await openContent(page,'Git / 评审');await page.locator('.review-tree-row').filter({hasText:'code.ts'}).click();await page.waitForFunction(()=>{const comments=document.querySelector('.review-comments');return comments&&comments.getBoundingClientRect().bottom<=innerHeight});
   await openContent(page,'文件');await page.waitForFunction(()=>{const panel=document.querySelector('.terminal-panel');return panel&&panel.getBoundingClientRect().bottom<=innerHeight});
   await chatView(page,false);await assertBottomDock()
   await page.getByRole('button',{name:'权限：请求批准',exact:true}).click()

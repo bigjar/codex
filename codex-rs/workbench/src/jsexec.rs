@@ -1,8 +1,7 @@
 //! Official code-mode cells in an owned child process, with JSON store/load only.
 //! This is not a Node runtime or an OS sandbox. Files/network are tool delegates.
 #[cfg(feature = "js-runtime")]
-#[path = "jsexec_trust.rs"]
-mod trust;
+use codex_workbench_sandbox::jsexec as trust;
 #[cfg(not(feature = "js-runtime"))]
 mod implementation {
     use crate::runtime::RunContext;

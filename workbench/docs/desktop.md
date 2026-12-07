@@ -1,5 +1,13 @@
 # 桌面客户端运维
 
+2026-11-12已安装聊天文件链接修复，版本0.6.16，构建 `8cd01b525907`。签名候选在隔离资料中验证旧文件名和 Markdown 链接均可打开 PPT。原项目登记 `第1期/output` 为附加目录后，安装版后端解析了原聊天的 PPT 引用，重启后仍能读取六页，文件摘要未变。替换时保留原应用和资料备份，消息及模型配置摘要一致。Mac 锁屏时未在原聊天窗口点击复验。[macOS arm64 安装包](../dist/desktop-0.6.16-file-links-20261112/NEXUS-Workbench-darwin-arm64.zip)
+
+2026-11-12已更新本机 `~/Applications/NEXUS Workbench.app`，版本0.6.16，构建 `bbd2a07582ee`。候选和实际安装路径均以隔离资料、本地假模型验证实时耗时、流式答复及刷新后的历史，也核对了 PTC 报错引导和回复语言补丁撤除。原16个聊天、110条消息、55次运行、13份草稿及模型配置通过内容摘要校验，旧应用、资料和桌面配置已冷备份。[macOS arm64 安装包](../dist/desktop-0.6.16-live-chat-20261112/NEXUS-Workbench-darwin-arm64.zip)
+
+2026-11-04搜索浮层与创建项目弹窗已一起安装到 `~/Applications/NEXUS Workbench.app`，版本0.6.15，构建 `23b4e3988b25`。完整82组Web（8＋1＋32＋41分段）、88状态、Desktop默认及候选/安装路径专项通过；真实原资料启动确认两个浮层可见。原15聊天、106消息、53运行和模型配置/项目/集成内容摘要保留；替换时data/profile整树摘要一致，旧App和资料冷备份已核验。Space未连接时不显示其范围。范围、首次夹具失败及恢复记录见[交付报告](../analysis/search-release-20261104/report.md)。
+
+2026-11-04侧栏时间排序修复已更新本机 `~/Applications/NEXUS Workbench.app`，版本0.6.15，构建 `50bec5991134`。原资料中“手动排序”已通过界面切换为用户要求的“最近更新”；正常启动恢复原聊天。15个聊天、106条消息、53次运行及模型配置通过内容摘要保留检查，旧应用/数据/profile冷备份均已核验。候选及实际安装路径的排序专项通过，Desktop默认检查通过；范围、首次测试失败和备份见[本轮记录](../analysis/sidebar-sort-20261104/report.md)。
+
 2026-11-04用户提问卡片复刻已更新本机安装版 `~/Applications/NEXUS Workbench.app`，版本0.6.15，构建 `cbfb089dab76`。实际安装路径以独立资料验证选择/自定义回传/窄窗，签名和构建身份verified；原15个聊天、102条消息、51次运行及模型配置保留。正常资料已发起重新启动，最后屏幕确认时系统锁屏。备份与检查见[本轮安装记录](../analysis/question-ui-20261104/desktop-installation.json)和[验收报告](../analysis/question-ui-20261104/report.md)。
 
 2026-11-04已将0.6.15安装到 `~/Applications/NEXUS Workbench.app`。原数据与Electron配置在原路径替换前后整树摘要一致；原13个聊天、92条消息、46次运行及模型配置在新安装版读取后再次通过业务内容摘要检查。实际安装路径的最小PATH主流程及真实SkillHub搜索/分类/详情/完整包预览、全局/项目安装、启停、卸载和冷重启恢复均通过；测试安装使用独立临时资料，未运行市场脚本或真实模型。正常Launch Services启动与CUA已确认原聊天历史和技能广场可见；应用留在技能发现页。冷备份和精确身份见[安装记录](../analysis/skillhub-integration-20261104/desktop-installation.json)及[验收报告](../analysis/skillhub-integration-20261104/report.md)。

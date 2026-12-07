@@ -11,6 +11,7 @@ use axum::{
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
+pub(crate) const MODEL_BUDGET_EXHAUSTED: &str = "模型请求预算不足";
 struct Reservation {
     ctx: Arc<RunContext>,
     reserved: u64,
@@ -68,11 +69,12 @@ impl Reservation {
             .unwrap_or(u64::MAX);
         let output = output.min(remaining.min(local).saturating_sub(input));
         if output < 1 {
+            budget.main_request_denied |= ctx.agent_id.is_none();
             if let Ok(mut reason) = ctx.limit_reason.try_lock() {
-                *reason = Some("模型请求预算不足".into());
+                *reason = Some(MODEL_BUDGET_EXHAUSTED.into());
             }
             ctx.run_cancel.cancel();
-            anyhow::bail!("模型请求预算不足");
+            anyhow::bail!(MODEL_BUDGET_EXHAUSTED);
         }
         let reserved = input.saturating_add(output);
         budget.reserved = budget.reserved.saturating_add(reserved);
@@ -1012,6 +1014,10 @@ async fn responses_inner(
         // first requests must not look like idle root turns without tool output.
         if ctx.agent_id.is_none() {
             p.next_round();
+            if let Some(hint) = p.guidance.take_hint() {
+                let instructions = input["instructions"].as_str().unwrap_or_default();
+                input["instructions"] = json!(format!("{instructions}\n{hint}"));
+            }
         } else {
             p.round += 1;
         }

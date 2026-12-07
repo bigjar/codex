@@ -44,8 +44,7 @@ type ComposerProps = {
   onStop: () => void
   compact?: boolean
   onModelSettings: () => void
-  modelName: string
-  assistantText?: string
+  predictionSourceRunId?: string
   permissionMode: PermissionMode
   fullAccessApproved: boolean
   onPermissionChange: (mode: PermissionMode, approved: boolean) => void
@@ -89,8 +88,7 @@ export function Composer({
   generalPreferences,
   onStop,
   compact = false,
-  modelName,
-  assistantText,
+  predictionSourceRunId,
   onModelSettings,
   permissionMode,
   fullAccessApproved,
@@ -112,7 +110,9 @@ export function Composer({
   const [memoryOpen,setMemoryOpen]=useState(false),[memoryEnabled,setMemoryEnabled]=useState(false)
   const [overlayStyle,setOverlayStyle]=useState<CSSProperties>({})
   const [cursor,setCursor]=useState(0),[focused,setFocused]=useState(false),[dismissedSlash,setDismissedSlash]=useState(false)
-  const prediction=useComposerPrediction({projectId:draftScope.projectId,threadId:draftScope.threadId,prefix:value,answer:assistantText,busy:running||sending||draftLoading||disabled,focused,model:modelName})
+  const [composing,setComposing]=useState(false)
+  const prediction=useComposerPrediction({...draftScope,sourceRunId:predictionSourceRunId,running:running||sending})
+  const ghostText=!value&&!draftLoading&&!disabled&&!composing&&!dictationBusy&&!voiceActive?prediction.text:''
   useEffect(()=>{let live=true;const refresh=()=>{void fetchMemoryView('/runtime/local-memory').then(result=>{if(live)setMemoryEnabled(result.settings?.enabled===true)}).catch(()=>{if(live)setMemoryEnabled(false)})};refresh();window.addEventListener(LOCAL_MEMORY_CHANGED_EVENT,refresh);window.addEventListener('focus',refresh);return()=>{live=false;window.removeEventListener(LOCAL_MEMORY_CHANGED_EVENT,refresh);window.removeEventListener('focus',refresh)}},[])
   const slashMatch=focused&&memoryEnabled&&!dismissedSlash?value.slice(0,cursor).match(/(^|\s)\/([^\s/]*)$/u):null
   const slashQuery=slashMatch?.[2].toLowerCase()
@@ -132,7 +132,7 @@ export function Composer({
 
   useLayoutEffect(() => {
     if (textareaRef.current) fitTextarea(textareaRef.current)
-  }, [value])
+  }, [value,ghostText])
   useLayoutEffect(()=>{
     if(!slashVisible)return
     const position=()=>{const anchor=textareaRef.current?.closest('.composer');if(!anchor)return;const rect=anchor.getBoundingClientRect();const bottom=getComputedStyle(anchor).getPropertyValue('--composer-overlay-placement').trim()==='bottom';setOverlayStyle(bottom?{top:'calc(100% + 4px)',bottom:'auto',maxHeight:Math.max(0,Math.min(320,window.innerHeight-rect.bottom-4))}:{bottom:'calc(100% + 8px)',top:'auto',maxHeight:Math.max(0,Math.min(320,rect.top-8))})}
@@ -226,16 +226,24 @@ export function Composer({
         ref={textareaRef}
         disabled={draftLoading||sending}
         aria-label="描述你想完成的任务"
+        aria-keyshortcuts={ghostText?'Tab':undefined}
         maxLength={60000}
-        placeholder="描述你想完成的任务…"
+        placeholder={ghostText||'描述你想完成的任务…'}
         value={value}
         onFocus={event=>{setFocused(true);setCursor(event.currentTarget.selectionStart)}}
         onBlur={()=>setFocused(false)}
         onSelect={event=>setCursor(event.currentTarget.selectionStart)}
-        onChange={(event) => {setValue(event.target.value);setCursor(event.target.selectionStart);setDismissedSlash(false)}}
+        onCompositionStart={()=>setComposing(true)}
+        onCompositionEnd={()=>setComposing(false)}
+        onChange={(event) => {if(event.target.value)prediction.dismiss();setValue(event.target.value);setCursor(event.target.selectionStart);setDismissedSlash(false)}}
         onKeyDown={(event) => {
-          if(event.nativeEvent.isComposing||event.keyCode===229)return
-          if(event.key==='Tab'&&!event.shiftKey&&!event.ctrlKey&&!event.altKey&&!event.metaKey&&prediction.text&&!slashVisible){event.preventDefault();setValue(prediction.text);prediction.clear();return}
+          if(composing||event.nativeEvent.isComposing||event.keyCode===229)return
+          if(event.key==='Tab'&&!event.shiftKey&&!event.ctrlKey&&!event.altKey&&!event.metaKey&&ghostText&&!event.currentTarget.value){
+            event.preventDefault()
+            setDraft(current=>current.text?current:{...current,text:ghostText})
+            prediction.dismiss()
+            return
+          }
           if(slashVisible){
             if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();openMemories();return}
             if(event.key==='Escape'){event.preventDefault();setDismissedSlash(true);return}
@@ -250,8 +258,6 @@ export function Composer({
           if(inverse||sends){event.preventDefault();void submit(inverse?generalPreferences.followUp!=='steer':running&&generalPreferences.followUp==='steer')}
         }}
       />
-      {prediction.text?<div className="composer-prediction" role="status"><button type="button" onMouseDown={e=>e.preventDefault()} onClick={()=>{setValue(prediction.text);prediction.clear();textareaRef.current?.focus()}}>Tab 接受草稿：{prediction.text}</button></div>:null}
-      {prediction.error?<small className="draft-status">预测：{prediction.error}</small>:null}
       {selectedPlugins.length ? <div className="composer-plugin-references" aria-label="已选择的插件">
         {selectedPlugins.map(plugin => <span key={plugin.id} className="plugin-mention"><Package size={14}/><span>{plugin.name}</span><button type="button" aria-label={`移除插件：${plugin.name}`} onClick={() => {setSelectedPlugins(current => current.filter(p => p.id !== plugin.id)); textareaRef.current?.focus({preventScroll: true})}}><X size={13}/></button></span>)}
         {pluginsBlocked ? <small role="status">{pluginsLoading ? '正在确认插件状态…' : pluginsError ? '插件状态读取失败，请点 + 重试或移除插件。' : '所选插件已停用、断开或卸载，请移除后发送。'}</small> : null}

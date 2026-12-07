@@ -9,6 +9,7 @@ use crate::{
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use std::io::Write;
 use std::sync::Arc;
 
 fn current_scope(ctx: &RunContext) -> Result<Scope> {
@@ -92,17 +93,78 @@ fn projection(
     view["untrusted"] = json!(true);
     view
 }
+async fn create_presentation(ctx: &RunContext, raw: &str, slides: &Value) -> Result<Value> {
+    ensure!(
+        ctx.request.permission_mode != Permission::ReadOnly,
+        "只读模式禁止新建产物"
+    );
+    ensure!(
+        super::extension(raw) == "pptx",
+        "新建演示文稿需要 .pptx 文件名"
+    );
+    let bytes = super::objects::create_presentation(slides)?;
+    let version = sha(&bytes);
+    let _gate = ctx.app.configuration_gate.acquire().await?;
+    let scope = current_scope(ctx)?;
+    let path = scope.path(&ctx.app, raw)?;
+    crate::workspace::reject_symlinks(&ctx.app, &scope, raw)?;
+    ensure!(
+        !path.exists(),
+        "目标已存在，请另选文件名或用 artifact_edit 编辑原件"
+    );
+    let parent = path.parent().ok_or_else(|| anyhow::anyhow!("缺少父目录"))?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(&bytes)?;
+    temp.as_file().sync_all()?;
+    let edit = crate::types::id("edit");
+    let mut record = json!({"id":edit,"kind":"presentation_created","run_id":ctx.rid,"thread_id":scope.thread,"project_id":scope.project,"root":scope.root,"path":path,"after_hash":version,"status":"prepared"});
+    ctx.app.store.put("edit", &edit, record.clone())?;
+    let commit = (|| -> Result<()> {
+        ensure!(!ctx.cancel.is_cancelled(), "任务已取消");
+        crate::workspace::reject_symlinks(&ctx.app, &scope, raw)?;
+        ensure!(scope.path(&ctx.app, raw)? == path, "目标路径已变化");
+        temp.persist_noclobber(&path)?;
+        Ok(())
+    })();
+    if let Err(error) = commit {
+        record["status"] = json!("failed");
+        ctx.app.store.put("edit", &edit, record)?;
+        return Err(error);
+    }
+    record["status"] = json!("finished");
+    ctx.app.store.put("edit", &edit, record).map_err(|e| {
+        crate::integrations::ExternalOutcomeUnknown(format!("演示文稿已保存，回执待核对：{e}"))
+    })?;
+    Ok(
+        json!({"path":raw,"version":version,"size":bytes.len(),"edit_id":edit,"slide_count":slides.as_array().map(Vec::len)}),
+    )
+}
+
 pub async fn execute(ctx: Arc<RunContext>, name: &str, body: Value) -> Result<Value> {
     let scope = current_scope(&ctx)?;
     let raw = body["path"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("缺少产物路径"))?;
     ensure!(super::supported(raw), "不支持此类型化产物");
+    if name == "create_presentation" {
+        return create_presentation(&ctx, raw, &body["slides"]).await;
+    }
     let path = scope.path(&ctx.app, raw)?;
     super::reject_links(&ctx.app, &scope, raw)?;
     let original = Files::new(&ctx).read_artifact(&path).await?;
     let version = sha(&original);
     if name == "artifact_open" {
+        if let Some(check) = body.get("delivery_check") {
+            ensure!(ctx.agent_id.is_none(), "最终交付校验需要主会话");
+            let verified = super::verification::check(raw, &original, check)?;
+            let relative = crate::workspace::project_roots::display(
+                &ctx.app,
+                &scope.project,
+                &scope.root,
+                &path,
+            )?;
+            return Ok(json!({"ok":true,"result":verified,"verified_files":{relative:version}}));
+        }
         ctx.observed
             .lock()
             .await

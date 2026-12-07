@@ -6,18 +6,13 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub const MAX_FILES: usize = 5;
+pub use crate::types::{
+    AttachmentRef, MAX_ATTACHMENT_FILES as MAX_FILES, validate_attachment_refs as validate_refs,
+};
 const IMAGE_LIMIT: usize = 2_000_000;
 const TOTAL_LIMIT: usize = 5_000_000;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct AttachmentRef {
-    pub id: String,
-}
 
 pub fn refs(value: &Value) -> Result<Vec<AttachmentRef>> {
     let refs: Vec<AttachmentRef> = if value.is_null() {
@@ -27,14 +22,6 @@ pub fn refs(value: &Value) -> Result<Vec<AttachmentRef>> {
     };
     validate_refs(&refs)?;
     Ok(refs)
-}
-pub fn validate_refs(refs: &[AttachmentRef]) -> Result<()> {
-    ensure!(refs.len() <= MAX_FILES, "附件最多5个");
-    let mut seen = std::collections::HashSet::new();
-    for r in refs {
-        ensure!(valid_id(&r.id) && seen.insert(&r.id), "附件标识无效或重复");
-    }
-    Ok(())
 }
 fn bytes(app: &Workbench, item: &Value) -> Result<Vec<u8>> {
     let id = item["id"]

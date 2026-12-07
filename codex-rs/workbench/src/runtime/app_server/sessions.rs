@@ -226,15 +226,152 @@ pub(super) fn status(app: &Workbench, id: &str, status: Value) -> Result<()> {
     Ok(())
 }
 
+const INSPECT_POOL_IDLE_TTL: Duration = Duration::from_secs(45);
+
+#[derive(PartialEq, Eq)]
+struct PoolKey {
+    executable: PathBuf,
+    home: PathBuf,
+    root: PathBuf,
+}
+
+struct PooledInspect {
+    key: PoolKey,
+    connection: Connection,
+    last_used: std::time::Instant,
+}
+
+impl Drop for PooledInspect {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.connection.child.take() {
+            let _ = child.start_kill();
+        }
+        if let Some(drainer) = self.connection.drainer.take() {
+            drainer.abort();
+        }
+    }
+}
+
+/// Runtime telemetry for [`InspectPool`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InspectPoolMetrics {
+    pub hits: u64,
+    pub misses: u64,
+    pub invalidations: u64,
+    pub warm: bool,
+}
+
+/// Reusable warm read-only `app-server` inspect process cache keyed by
+/// `(executable, CODEX_HOME, workspace_root)`.
+#[derive(Default)]
+pub struct InspectPool {
+    slot: std::sync::Mutex<Option<PooledInspect>>,
+    hits: std::sync::atomic::AtomicU64,
+    misses: std::sync::atomic::AtomicU64,
+    invalidations: std::sync::atomic::AtomicU64,
+}
+
+impl InspectPool {
+    fn take(&self, key: &PoolKey) -> Option<Connection> {
+        let mut guard = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(mut entry) = guard.take() else {
+            self.misses
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        };
+        let alive = entry.key == *key
+            && entry.last_used.elapsed() < INSPECT_POOL_IDLE_TTL
+            && entry
+                .connection
+                .child
+                .as_mut()
+                .is_some_and(|child| child.try_wait().ok().flatten().is_none());
+        if !alive {
+            self.misses
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            drop(entry);
+            return None;
+        }
+        self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tracing::debug!("inspect_pool hit");
+        if let Ok(mut notices) = entry.connection.notifications.lock() {
+            notices.clear();
+        }
+        // Extract connection without killing the live child in `PooledInspect::drop`.
+        let connection = Connection {
+            notifications: entry.connection.notifications.clone(),
+            rpc: entry.connection.rpc.clone(),
+            child: entry.connection.child.take(),
+            drainer: entry.connection.drainer.take(),
+            receipt: entry.connection.receipt.take(),
+            pool_key: entry.connection.pool_key.take(),
+        };
+        Some(connection)
+    }
+
+    fn put(&self, key: PoolKey, mut connection: Connection) {
+        let alive = connection
+            .child
+            .as_mut()
+            .is_some_and(|child| child.try_wait().ok().flatten().is_none());
+        if !alive {
+            return;
+        }
+        let mut guard = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(PooledInspect {
+            key,
+            connection,
+            last_used: std::time::Instant::now(),
+        });
+    }
+
+    pub fn invalidate(&self) {
+        self.invalidations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tracing::debug!("inspect_pool invalidated");
+        let mut guard = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.take();
+    }
+
+    pub fn metrics(&self) -> InspectPoolMetrics {
+        let warm = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        InspectPoolMetrics {
+            hits: self.hits.load(std::sync::atomic::Ordering::Relaxed),
+            misses: self.misses.load(std::sync::atomic::Ordering::Relaxed),
+            invalidations: self
+                .invalidations
+                .load(std::sync::atomic::Ordering::Relaxed),
+            warm,
+        }
+    }
+}
+
 pub(super) struct Connection {
     pub(super) notifications: Arc<std::sync::Mutex<Vec<Value>>>,
     pub(super) rpc: Arc<Rpc>,
     child: Option<tokio::process::Child>,
     drainer: Option<tokio::task::JoinHandle<()>>,
     pub(super) receipt: Option<Value>,
+    pool_key: Option<PoolKey>,
 }
 impl Drop for Connection {
     fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+        }
         if let Some(drainer) = &self.drainer {
             drainer.abort();
         }
@@ -242,16 +379,26 @@ impl Drop for Connection {
 }
 impl Connection {
     pub(super) async fn open(app: &Workbench, home: &Path, host: Option<&str>) -> Result<Self> {
-        Self::connect(app, home, host, false).await
+        Self::connect(app, home, host, false, false).await
+    }
+    /// Open a read-only inspect connection backed by [`InspectPool`] when no
+    /// active conversation control channel owns `host`.
+    pub(super) async fn open_pooled(
+        app: &Workbench,
+        home: &Path,
+        host: Option<&str>,
+    ) -> Result<Self> {
+        Self::connect(app, home, host, false, true).await
     }
     pub(super) async fn prepare(app: &Workbench, home: &Path) -> Result<Self> {
-        Self::connect(app, home, None, true).await
+        Self::connect(app, home, None, true, false).await
     }
     async fn connect(
         app: &Workbench,
         home: &Path,
         host: Option<&str>,
         prepare: bool,
+        pooled: bool,
     ) -> Result<Self> {
         if let Some(host) = host {
             let active: Vec<_> = app.runtime.active.lock().await.values().cloned().collect();
@@ -267,11 +414,24 @@ impl Connection {
                             child: None,
                             drainer: None,
                             receipt: None,
+                            pool_key: None,
                         });
                     }
                     anyhow::bail!("会话正在初始化，请稍后读取内核状态");
                 }
             }
+        }
+        let key = PoolKey {
+            executable: app.app_server_executable.clone(),
+            home: home.to_path_buf(),
+            root: app.default_workspace.clone(),
+        };
+        if pooled
+            && !prepare
+            && let Some(mut cached) = app.runtime.inspect_pool.take(&key)
+        {
+            cached.pool_key = Some(key);
+            return Ok(cached);
         }
         let child =
             super::command(&app.app_server_executable, home, &app.default_workspace)?.spawn()?;
@@ -282,6 +442,7 @@ impl Connection {
             child: Some(child),
             drainer: None,
             receipt: None,
+            pool_key: (pooled && !prepare).then_some(key),
         };
         let result = async {
             let boot = InspectBootstrap { home: home.into(), root: app.default_workspace.clone() };
@@ -331,6 +492,17 @@ impl Connection {
         }
         result
     }
+
+    pub(super) async fn release(mut self, app: &Workbench, reusable: bool) -> Result<()> {
+        if reusable
+            && let Some(key) = self.pool_key.take()
+            && self.child.is_some()
+        {
+            app.runtime.inspect_pool.put(key, self);
+            return Ok(());
+        }
+        self.close().await
+    }
 }
 
 pub(super) fn home(app: &Workbench) -> Result<PathBuf> {
@@ -340,7 +512,7 @@ pub(super) fn home(app: &Workbench) -> Result<PathBuf> {
 pub(super) async fn snapshot(app: &Workbench, mapping: &Value) -> Result<Value> {
     let _gate = app.runtime.session_queries.acquire().await?;
     let home = home(app)?;
-    let mut connection = Connection::open(app, &home, None).await?;
+    let connection = Connection::open_pooled(app, &home, None).await?;
     let result = async {
         let thread = read_bound(&connection.rpc, &home, mapping).await?;
         let mut cursor = None;
@@ -376,7 +548,7 @@ pub(super) async fn snapshot(app: &Workbench, mapping: &Value) -> Result<Value> 
         Ok::<_, anyhow::Error>(json!({"thread":thread,"turns":turns}))
     }
     .await;
-    let closed = connection.close().await;
+    let closed = connection.release(app, result.is_ok()).await;
     result.and_then(|value| {
         closed?;
         Ok(value)
@@ -400,14 +572,14 @@ pub(crate) async fn read(
         );
     };
     let home = home(app)?;
-    let mut connection = Connection::open(app, &home, Some(id)).await?;
+    let connection = Connection::open_pooled(app, &home, Some(id)).await?;
     let result = async {
         let thread = read_bound(&connection.rpc, &home, &mapping).await?;
         let response: ThreadTurnsListResponse = connection.rpc.call(ClientRequest::ThreadTurnsList { request_id: RequestId::Integer(0), params: ThreadTurnsListParams { thread_id: thread.id.clone(), cursor, limit: Some(limit), sort_direction: Some(SortDirection::Desc), items_view: Some(TurnItemsView::Full) } }).await?;
         save(app, id, &thread, None, connection.receipt.clone())?;
         Ok::<_, anyhow::Error>(json!({"source":"app-server","bound":true,"thread":thread,"turns":response.data,"next_cursor":response.next_cursor,"prev_cursor":response.backwards_cursor,"host_thread_id":id}))
     }.await;
-    let closed = connection.close().await;
+    let closed = connection.release(app, result.is_ok()).await;
     result.and_then(|value| {
         closed?;
         Ok(value)
@@ -422,16 +594,21 @@ pub(crate) async fn list(
 ) -> Result<Value> {
     ensure!((1..=100).contains(&limit), "会话分页大小必须为1–100");
     let _gate = app.runtime.session_queries.acquire().await?;
+    let host_ids: Vec<String> = app
+        .store
+        .entities("thread")?
+        .into_iter()
+        .filter_map(|thread| thread["id"].as_str().map(str::to_owned))
+        .collect();
+    let mappings = app.store.entities_by_ids("kernel_thread", &host_ids)?;
     let mut known = HashMap::new();
-    for thread in app.store.entities("thread")? {
-        if let Some(host) = thread["id"].as_str()
-            && let Some(mapping) = app.store.entity("kernel_thread", host)?
-        {
+    for host in host_ids {
+        if let Some(mapping) = mappings.get(&host) {
             ensure!(
                 known
                     .insert(
                         mapping["id"].as_str().unwrap_or("").to_owned(),
-                        (host.to_owned(), mapping)
+                        (host, mapping.clone())
                     )
                     .is_none(),
                 "多个工作台聊天绑定了同一内核会话"
@@ -442,7 +619,7 @@ pub(crate) async fn list(
         return Ok(json!({"source":"app-server","sessions":[],"next_cursor":null}));
     }
     let home = home(app)?;
-    let mut connection = Connection::open(app, &home, None).await?;
+    let connection = Connection::open_pooled(app, &home, None).await?;
     let result = async {
         let params = ThreadListParams {
             cursor,
@@ -483,7 +660,7 @@ pub(crate) async fn list(
         )
     }
     .await;
-    let closed = connection.close().await;
+    let closed = connection.release(app, result.is_ok()).await;
     result.and_then(|value| {
         closed?;
         Ok(value)

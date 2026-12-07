@@ -1,9 +1,9 @@
-import { memo, useMemo, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { Check, ChevronRight, Circle, FilePenLine, FileText, FolderOpen, Globe, ListChecks, LoaderCircle, Package, Search, Terminal, Workflow, X } from 'lucide-react'
 import type { RunEvent,RunTraceData,FileDelivery as Delivery } from '../types'
 import {FileDelivery,FileDeliveryContext} from './FileDelivery'
 import type {FileReference} from '../lib/file-reference'
-import { conversationSegments, type ToolSegment } from '../lib/conversation'
+import { conversationSegments, type TextSegment, type ToolSegment } from '../lib/conversation'
 import {activitySummary,conversationPresentation,type ActivityGroup} from '../lib/conversation-presentation'
 import { MarkdownMessage } from './MarkdownMessage'
 import { durationLabel,RunDetails } from './RunDetails'
@@ -53,25 +53,80 @@ const ToolActivity=memo(function ToolActivity({group}:{group:ActivityGroup}){
   </details>
 })
 
+function revealThrough(text: string, offset: number, length: number) {
+  const end = Math.min(text.length, offset + length)
+  const next = text.charCodeAt(end)
+  return text.slice(0, next >= 0xdc00 && next <= 0xdfff ? end + 1 : end)
+}
+
+const ConversationText = memo(function ConversationText({segment, running, answer = false}: {segment: TextSegment; running: boolean; answer?: boolean}) {
+  const streaming = running && !segment.complete
+  const {text} = segment
+  const [shown, setShown] = useState(() => streaming ? revealThrough(text, 0, 24) : text)
+  const revealed = useRef(shown)
+  const content = streaming && text.startsWith(shown) ? shown : text
+
+  useEffect(() => {
+    const reveal = (next: string) => {
+      if (revealed.current === next) return
+      revealed.current = next
+      setShown(next)
+    }
+    const motion = window.matchMedia('(prefers-reduced-motion: reduce)')
+    if (!streaming || !text.startsWith(revealed.current) || document.hidden || motion.matches) {
+      reveal(text)
+      return
+    }
+    if (revealed.current === text) return
+    // Paint ordinary deltas a few words at a time. Catch up promptly on large
+    // bursts without delaying tool events or the canonical completed message.
+    const step = Math.max(24, Math.ceil((text.length - revealed.current.length) / 16))
+    let frame = requestAnimationFrame(function advance() {
+      reveal(revealThrough(text, revealed.current.length, step))
+      if (revealed.current !== text) frame = requestAnimationFrame(advance)
+    })
+    const flush = () => {
+      if (document.hidden || motion.matches) {
+        cancelAnimationFrame(frame)
+        reveal(text)
+      }
+    }
+    document.addEventListener('visibilitychange', flush)
+    motion.addEventListener('change', flush)
+    return () => {
+      cancelAnimationFrame(frame)
+      document.removeEventListener('visibilitychange', flush)
+      motion.removeEventListener('change', flush)
+    }
+  }, [streaming, text])
+
+  return <div className={`conversation-segment${answer ? ' conversation-segment--answer' : ''}`} data-segment-id={segment.id}>
+    <MarkdownMessage content={content}/>
+  </div>
+})
+
 export function ConversationRun({events:liveEvents=[],content='',running=false,scope,delivery,runId,onOpenFile,filesDisabled=false,trace,elapsedMs,startedAt}: {events?: RunEvent[]; content?: string; running?: boolean;scope?:DevScope;delivery?:Delivery|null;runId?:string;onOpenFile?:(file:FileReference)=>void;filesDisabled?:boolean;trace?:RunTraceData;elapsedMs?:number;startedAt?:number|null}) {
   const events=trace?.events??liveEvents
-  const savedDelivery=delivery??[...events].reverse().find(event=>event.delivery)?.delivery
-  const fileContext=useMemo(()=>onOpenFile?{open:(file:FileReference)=>onOpenFile({...file,runId:savedDelivery?.run_id??runId}),files:savedDelivery?.files||[],disabled:filesDisabled}:null,[onOpenFile,savedDelivery,runId,filesDisabled])
+  const savedDelivery=delivery??[...events].reverse().find(event=>event.kind==='run_complete'&&event.delivery)?.delivery
+  const fileContext=useMemo(()=>onOpenFile?{
+    open:(file:FileReference)=>{
+      const recorded=savedDelivery?.files.some(entry=>entry.path===file.path)||savedDelivery?.changes.some(entry=>entry.path===file.path)
+      onOpenFile({...file,runId:recorded?(savedDelivery?.run_id??runId):undefined})
+    },
+    files:savedDelivery?.files||[],disabled:filesDisabled
+  }:null,[onOpenFile,savedDelivery,runId,filesDisabled])
   const segments = useMemo(()=>conversationSegments(events,content,running),[events,content,running])
   const {process,answers}=useMemo(()=>conversationPresentation(segments),[segments])
   const interrupted=events.some(event=>!event.agent_id&&(!event.role||event.role==='main')&&(event.kind==='error'||event.kind==='run_complete'&&['cancelled','failed','interrupted'].includes(event.status??'')))
-  const pendingTool = segments.some(segment=>segment.kind==='tool' && ['running','waiting'].includes(segment.status))
-  const streamingText = segments.some(segment=>segment.kind==='text' && !segment.complete)
-  const turnKey=runId??events.find(event=>event.run_id)?.run_id
+  const turnKey=runId??savedDelivery?.run_id??events.find(event=>event.run_id)?.run_id
   const disclosureKey=turnKey?JSON.stringify([scope?.projectId,scope?.threadId,turnKey]):undefined
   return <FileDeliveryContext.Provider value={fileContext}><div className="conversation-segments" aria-label="本轮对话">
-    <RunDetails key={disclosureKey??'turn'} disclosureKey={disclosureKey} events={events} trace={trace} elapsedMs={elapsedMs} startedAt={startedAt} running={running} hasFinalAnswer={answers.length>0} interrupted={interrupted}>
-      <div className="conversation-process" aria-label="本轮操作过程">{process.map(segment=>segment.kind==='input'?<div className="running-user-input" key={segment.id}><small>补充要求</small><p>{segment.text}</p>{scope&&segment.attachments?<AttachmentList scope={scope} items={segment.attachments}/>:null}</div>:segment.kind==='activity'?<ToolActivity key={segment.id} group={segment}/>:<div key={segment.id} className="conversation-segment" data-segment-id={segment.id}><MarkdownMessage content={segment.text}/>{!segment.complete&&running?<span className="streaming-cursor" aria-label="正在输出"/>:null}</div>)}
-      {running&&!pendingTool&&!streamingText?<div className="conversation-working" role="status"><LoaderCircle size={14}/><span>{segments.length?'正在继续处理…':'正在开始…'}</span></div>:null}</div>
+    <RunDetails key={disclosureKey??'turn'} disclosureKey={disclosureKey} events={events} trace={trace} elapsedMs={elapsedMs} startedAt={startedAt} running={running} hasFinalAnswer={answers.length>0} answerStartedAtMs={answers[0]?.startedAtMs} interrupted={interrupted}>
+      <div className="conversation-process" aria-label="本轮操作过程">{process.map(segment=>segment.kind==='input'?<div className="running-user-input" key={segment.id}><small>补充要求</small><p>{segment.text}</p>{scope&&segment.attachments?<AttachmentList scope={scope} items={segment.attachments}/>:null}</div>:segment.kind==='activity'?<ToolActivity key={segment.id} group={segment}/>:<ConversationText key={segment.id} segment={segment} running={running}/>)}</div>
     </RunDetails>
-    {answers.length?<div className="conversation-final" aria-label="最终答复">{answers.map(segment=><div key={segment.id} className="conversation-segment conversation-segment--answer" data-segment-id={segment.id}><MarkdownMessage content={segment.text}/>{!segment.complete&&running?<span className="streaming-cursor" aria-label="正在输出"/>:null}</div>)}</div>:null}
+    {answers.length?<div className="conversation-final" aria-label="最终答复">{answers.map(segment=><ConversationText key={segment.id} segment={segment} running={running} answer/>)}</div>:null}
     <AsyncHookJobs events={events} running={running}/>
     <ModelHookJobs events={events} running={running}/>
-    <FileDelivery delivery={savedDelivery}/>
+    <FileDelivery key={disclosureKey} delivery={savedDelivery} scope={scope} runId={turnKey} hasChecks={events.some(event=>event.kind==='verification'&&event.status!=='not_requested'||event.kind==='tool_result'&&event.ok===false)}/>
   </div></FileDeliveryContext.Provider>
 }

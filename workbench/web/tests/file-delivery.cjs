@@ -4,6 +4,7 @@ const {waitProject}=require('./ui-navigation.cjs')
 ;(async()=>{
  if(!process.env.TEST_BASE_URL)throw Error('Use isolated tests/run.cjs file-delivery')
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'nexus-delivery-')),seed=path.join(root,'seed.pptx')
+ const output=fs.mkdtempSync(path.join(os.tmpdir(),'nexus-delivery-output-'))
  const xml={
  '[Content_Types].xml':'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>',
  'ppt/presentation.xml':'<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="r1"/></p:sldIdLst><p:sldSz cx="9144000" cy="5143500"/></p:presentation>',
@@ -15,11 +16,11 @@ const {waitProject}=require('./ui-navigation.cjs')
  const browser=await chromium.launch({headless:true,...process.env.CHROME_PATH?{executablePath:process.env.CHROME_PATH}:{}})
  try{
   const page=await browser.newPage({viewport:{width:1440,height:1000}}),errors=[];page.on('pageerror',e=>errors.push(String(e)));page.setDefaultTimeout(20000)
-  await page.goto(process.env.TEST_BASE_URL,{waitUntil:'networkidle'});await page.getByRole('button',{name:'打开项目文件夹',exact:true}).click();await page.getByLabel('文件夹绝对路径').fill(root);await page.getByRole('dialog').getByRole('button',{name:'打开项目',exact:true}).click();await waitProject(page,path.basename(root))
+  await page.goto(process.env.TEST_BASE_URL,{waitUntil:'networkidle'});await page.getByRole('button',{name:'打开项目文件夹',exact:true}).click();await require('./ui-navigation.cjs').addProjectFolder(page,root);await page.getByRole('dialog').getByRole('button',{name:'创建项目',exact:true}).click();await waitProject(page,path.basename(root))
   await page.getByLabel('描述你想完成的任务').fill('FILE_DELIVERY_AUDIT '+JSON.stringify({root}));await page.getByRole('button',{name:'发送任务',exact:true}).click()
   const cards=page.getByRole('region',{name:'本轮交付文件'});await cards.waitFor({timeout:60000});await page.getByRole('button',{name:'停止任务',exact:true}).waitFor({state:'hidden'})
   assert.match(await cards.innerText(),/AI 行业趋势.pptx/);assert.match(await cards.innerText(),/note.txt/);assert.doesNotMatch(await cards.innerText(),/removed.txt|verify.tmp|seed.pptx/)
-  const changes=page.getByLabel('本轮文件变更');await changes.locator(':scope > summary').click();assert.equal(await changes.getByLabel('note.txt 本轮差异').isVisible(),false,'raw patches stay behind a per-file disclosure');await changes.locator('.delivery-change-file > summary').filter({hasText:'note.txt'}).press('Enter');await changes.getByLabel('note.txt 本轮差异').waitFor();assert.match(await changes.innerText(),/-old text/);assert.match(await changes.innerText(),/DELIVERY_SECOND_LINE/)
+  const changes=page.getByLabel('本轮文件变更');await changes.locator('.delivery-change-file > summary').filter({hasText:'note.txt'}).waitFor();assert.equal(await changes.getByLabel('note.txt 本轮差异').isVisible(),false,'raw patches stay behind a per-file disclosure');await changes.locator('.delivery-change-file > summary').filter({hasText:'note.txt'}).press('Enter');await changes.getByLabel('note.txt 本轮差异').waitFor();assert.match(await changes.innerText(),/-old text/);assert.match(await changes.innerText(),/DELIVERY_SECOND_LINE/)
   // Inline code is enhanced only because the verified delivery contains this file.
   await page.locator('.markdown-message button.inline-file-reference').filter({hasText:'AI 行业趋势.pptx'}).click()
   const viewer=page.getByRole('region',{name:'富产物查看器'});await viewer.waitFor();await viewer.getByText('CHAT_DELIVERY_PPT',{exact:true}).first().waitFor()
@@ -41,7 +42,36 @@ const {waitProject}=require('./ui-navigation.cjs')
   if(process.env.FILE_DELIVERY_SCREENSHOT_PATH){await cards.locator('.delivery-file-open').filter({hasText:'AI 行业趋势.pptx'}).click();await viewer.getByText('CHAT_DELIVERY_PPT',{exact:true}).first().waitFor();await page.screenshot({path:process.env.FILE_DELIVERY_SCREENSHOT_PATH})}
   // A file removed after delivery stays in history but cannot be opened/downloaded.
   fs.unlinkSync(path.join(root,'AI 行业趋势.pptx'));await cards.locator('.delivery-file-open').filter({hasText:'AI 行业趋势.pptx'}).click();await page.getByText(/无法打开交付文件/).waitFor()
+  // An older reply only named a PPT saved in a sibling output directory.
+  // Adding that directory to the project must make both inline forms work
+  // without making the old delivery record point at a different file.
+  const siblingName='三城 复盘.pptx'
+  fs.copyFileSync(seed,path.join(output,siblingName))
+  await page.route(legacyRoute,async route=>{
+   const response=await route.fetch(),body=await response.json()
+   const last=body.messages.findLast(message=>message.role==='assistant')
+   last.content+='\n\n`'+siblingName+'`\n\n[旧报告链接]('+encodeURIComponent(siblingName)+')'
+   await route.fulfill({response,json:body})
+  })
+  await page.reload({waitUntil:'domcontentloaded'})
+  const legacyPpt=page.getByRole('button',{name:siblingName,exact:true})
+  await legacyPpt.click()
+  await page.getByText(/项目目录中找不到此文件/).waitFor()
+  const updated=await page.evaluate(async({threadId,root,output})=>{
+   const detail=await fetch('/api/threads/'+threadId).then(r=>r.json())
+   return (await fetch('/api/runtime/projects/'+detail.run_options.workspace_id,{
+    method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify({folders:[{path:root},{path:output}],primary_path:root,reviewed:true})
+   })).ok
+  },{threadId,root,output})
+  assert.equal(updated,true)
+  await legacyPpt.click()
+  await viewer.getByText('CHAT_DELIVERY_PPT',{exact:true}).first().waitFor()
+  const link=page.getByRole('button',{name:'旧报告链接',exact:true})
+  const target=page.waitForResponse(response=>response.ok()&&response.url().includes('/dev/file-target')&&new URL(response.url()).searchParams.get('path')===siblingName)
+  await link.click()
+  assert.match((await (await target).json()).path,/^@root\/[^/]+\/三城 复盘\.pptx$/)
+  await viewer.getByText('CHAT_DELIVERY_PPT',{exact:true}).first().waitFor()
   await page.setViewportSize({width:430,height:820});await page.waitForFunction(()=>document.documentElement.scrollWidth<=innerWidth);assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true)
   assert.deepEqual(errors,[]);console.log('PASS: shell-generated PPT, delivery cards, saved diff, preview/download, reload, legacy filename action, local line links, external/safe URL handling and deleted-file rejection')
- }finally{await browser.close();fs.rmSync(root,{recursive:true,force:true})}
+ }finally{await browser.close();fs.rmSync(root,{recursive:true,force:true});fs.rmSync(output,{recursive:true,force:true})}
 })().catch(e=>{console.error(e);process.exitCode=1})

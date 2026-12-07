@@ -11,7 +11,7 @@ const {waitProject}=require('./ui-navigation.cjs')
  const api=async(route,init)=>{const r=await fetch(`${process.env.TEST_BASE_URL}/api/${route}`,init);const data=await r.json();assert.equal(r.ok,true,JSON.stringify(data));return data}
  try{
   const p=await browser.newPage({viewport:{width:1280,height:900}}),errors=[];p.on('pageerror',e=>errors.push(String(e)))
-  await p.goto(process.env.TEST_BASE_URL,{waitUntil:'networkidle'});await p.getByRole('button',{name:'打开项目文件夹',exact:true}).click();await p.getByLabel('文件夹绝对路径').fill(root);await p.getByRole('dialog').getByRole('button',{name:'打开项目',exact:true}).click();await waitProject(p,path.basename(root))
+  await p.goto(process.env.TEST_BASE_URL,{waitUntil:'networkidle'});await p.getByRole('button',{name:'打开项目文件夹',exact:true}).click();await require('./ui-navigation.cjs').addProjectFolder(p,root);await p.getByRole('dialog').getByRole('button',{name:'创建项目',exact:true}).click();await waitProject(p,path.basename(root))
   for(const [index,prompt] of ['工作流UI第一轮','工作流UI第二轮'].entries()){
    await p.getByLabel('描述你想完成的任务').fill(prompt);await p.getByRole('button',{name:'发送任务',exact:true}).click();await p.waitForFunction(n=>document.querySelectorAll('.result-text').length===n,index+1)
    // Live text can precede the durable terminal transaction used as the fork baseline.

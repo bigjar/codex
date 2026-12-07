@@ -9,7 +9,7 @@ const {waitProject}=require('./ui-navigation.cjs')
  const errors=[];page.on('pageerror',e=>errors.push(String(e)));const ids=[]
  const tasks=()=>page.getByRole('navigation',{name:'任务管理'}).getByRole('button',{name:'任务',exact:true}),dialog=()=>page.getByRole('dialog',{name:/定时任务/}),fresh=async()=>{await page.reload({waitUntil:'domcontentloaded'});await tasks().click()}
  try{
-  await page.goto(base,{waitUntil:'networkidle'});await page.getByRole('button',{name:'打开项目文件夹',exact:true}).click();await page.getByLabel('文件夹绝对路径').fill(root);await page.getByRole('dialog').getByRole('button',{name:'打开项目',exact:true}).click();await waitProject(page,path.basename(root))
+  await page.goto(base,{waitUntil:'networkidle'});await page.getByRole('button',{name:'打开项目文件夹',exact:true}).click();await require('./ui-navigation.cjs').addProjectFolder(page,root);await page.getByRole('dialog').getByRole('button',{name:'创建项目',exact:true}).click();await waitProject(page,path.basename(root))
   await page.getByLabel('描述你想完成的任务').fill('HEARTBEAT_ORIGINAL_CONTEXT');await page.getByRole('button',{name:'发送任务',exact:true}).click();await page.getByText('HEARTBEAT_STABLE_RESULT',{exact:true}).waitFor();await page.getByRole('button',{name:'停止任务',exact:true}).waitFor({state:'hidden'})
   const tid=await page.evaluate(()=>localStorage.getItem('agent-thread')),project=(await api('threads/'+tid)).thread.workspace_id
   await tasks().click();await page.getByRole('button',{name:'创建定时任务',exact:true}).click();await page.getByLabel('计划名称').fill('原聊天续办验证');await page.getByLabel('计划内容').fill('HEARTBEAT_CONTINUE');await page.getByLabel('计划通知策略').selectOption('changes')

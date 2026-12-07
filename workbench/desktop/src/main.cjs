@@ -15,6 +15,7 @@ const {DesktopCompanion}=require('./companion-window.cjs')
 const {ExternalEditors}=require('./external-editors.cjs')
 const {DesktopThreadMenu}=require('./thread-menu.cjs')
 const {ThreadWorkspaceTargets}=require('./thread-workspace.cjs')
+const {DesktopEventsStream}=require('./events-stream.cjs')
 
 app.setName('NEXUS Workbench')
 const cli=parseArgs(process.argv.slice(app.isPackaged?1:2))
@@ -135,7 +136,21 @@ function validateSender(event) {
 function showWindow() {if(window){window.show();window.focus()}}
 function openThread(id){if(!/^[A-Za-z0-9_-]{1,160}$/.test(id))return;state.initialThread=id;showWindow();if(window&&!window.isDestroyed())window.webContents.send('desktop:open-thread',id)}
 const attention=new DesktopNotifications({fetchItems:async()=>{if(state.state!=='ready')return[];const r=await backend.fetch('/api/runtime/attention',{signal:AbortSignal.timeout(5000)});if(!r.ok)throw Error('通知读取失败');const items=(await r.json()).items;if(companion.info().mode!=='off'){const response=await backend.fetch('/api/threads',{signal:AbortSignal.timeout(5000)});if(response.ok){const threads=(await response.json()).threads||[],waiting=new Set(items.filter(item=>item.kind==='approval'||item.kind==='question').map(item=>item.thread_id));for(const thread of threads)if(thread.active_run?.status==='waiting')waiting.add(thread.id);companion.update({running:threads.filter(thread=>thread.active_run?.status==='running'&&!waiting.has(thread.id)).length,waiting:waiting.size,failed:items.filter(item=>item.kind==='completion'&&item.id.endsWith(':failed')).length})}}return items},foreground:()=>Boolean(window?.isFocused()),preferences:()=>notificationPreferences(settings.notifications),open:openThread,show:({title,body,click})=>{if(Notification.isSupported()){const n=new Notification({title,body});n.on('click',click);n.show()}}})
-const attentionTimer=setInterval(()=>{if(state.state==='ready')void attention.poll().catch(()=>{})},5000);attentionTimer.unref()
+let attentionPushPending=false
+function triggerAttentionPoll(){
+  if(state.state!=='ready'||attentionPushPending)return
+  attentionPushPending=true
+  void attention.poll().catch(()=>{}).finally(()=>{attentionPushPending=false})
+}
+const eventsStream=new DesktopEventsStream({
+  fetchStream:(route,init)=>backend.fetch(route,init),
+  onEvent:event=>{
+    if(event.kind==='attention_changed'||event.kind==='runs_changed'||event.kind==='threads_changed'||event.kind==='resync_required'){
+      triggerAttentionPoll()
+    }
+  },
+})
+const attentionTimer=setInterval(()=>{if(state.state==='ready'&&!eventsStream.connected)triggerAttentionPoll()},30000);attentionTimer.unref()
 app.on('open-url',(event,url)=>{event.preventDefault();const id=parseDeepLink(url);if(id)openThread(id)})
 function saveWindow() {
   if(window&&!window.isDestroyed())settings={...settings,bounds:window.getNormalBounds(),maximized:window.isMaximized()}
@@ -146,6 +161,7 @@ async function boot() {
   if(booting)return booting
   booting=(async()=>{
     publish({state:'starting',message:'正在启动工作台…'})
+    eventsStream.stop()
     await backend?.stop()
     backend=new BackendHost({...paths,data,workspace,node:process.execPath,logFile:path.join(userData,'logs/backend.log')})
     backend.on('offline',message=>{if(!quitting){publish({state:'offline',message});if(!booting&&window&&!window.isDestroyed())void navigate('app://workbench/desktop/startup.html').catch(()=>{})}})
@@ -159,6 +175,8 @@ async function boot() {
       }
       if(!companionRestored){const savedCompanion=settings.companion;companionRestored=true;if(savedCompanion?.mode&&savedCompanion.mode!=='off')try{companion.set(savedCompanion)}catch(error){console.error('Companion configuration:',error.message)}}
       publish({state:'ready',message:'',initialThread:cli.thread || state.initialThread})
+      eventsStream.start()
+      triggerAttentionPoll()
       if(!quitting&&window&&!window.isDestroyed())await navigate(APP_URL)
       settings.initialized=true;saveSettings(settingsFile,settings)
     } catch(error) {
@@ -209,12 +227,12 @@ else {
         const ok=await new Promise(resolve=>{const timer=setTimeout(()=>{draftFlush=undefined;resolve(false)},5000);draftFlush={nonce,resolve:ok=>{clearTimeout(timer);draftFlush=undefined;resolve(ok)}};window.webContents.send('desktop:flush-drafts',nonce)})
         if(!ok){quitting=false;showWindow();await dialog.showMessageBox(window,{message:'草稿尚未保存，已保留当前窗口。',detail:'请检查连接或草稿冲突，保存后再次退出。'});return}
       }
-      shortcuts.clear();await threadMenus.destroy();companion.destroy();await backend?.stop();await booting;session.defaultSession.flushStorageData();quitApproved=true;if(installUpdate)autoUpdater.quitAndInstall();else app.exit(0)
+      eventsStream.stop();shortcuts.clear();await threadMenus.destroy();companion.destroy();await backend?.stop();await booting;session.defaultSession.flushStorageData();quitApproved=true;if(installUpdate)autoUpdater.quitAndInstall();else app.exit(0)
     })()
   })
   app.whenReady().then(async()=>{
-    session.defaultSession.setPermissionRequestHandler((contents,permission,callback,details)=>{if(Boolean(localWindow(contents))&&trustedPage(contents.getURL())&&details.isMainFrame===true&&trustedPage(details.requestingUrl)){callback(permission==='clipboard-sanitized-write'||permission==='media'&&(details.securityOrigin==='app://workbench'||details.securityOrigin==='app://workbench/')&&details.mediaTypes?.length>0&&details.mediaTypes.every(type=>type==='audio'));return}if(localWindow(contents)&&trustedPage(contents.getURL()))void mcpDevices.allow(contents,permission,details).then(callback,()=>callback(false));else callback(false)})
-    session.defaultSession.setPermissionCheckHandler((contents,permission,origin,details)=>Boolean(localWindow(contents)&&contents&&trustedPage(contents.getURL())&&details.isMainFrame===true&&trustedPage(details.requestingUrl)&&(origin==='app://workbench'||origin==='app://workbench/')&&(permission==='clipboard-sanitized-write'||permission==='media'&&(details.securityOrigin==='app://workbench'||details.securityOrigin==='app://workbench/')&&details.mediaType==='audio')))
+    session.defaultSession.setPermissionRequestHandler((contents,permission,callback,details)=>{if(Boolean(localWindow(contents))&&trustedPage(contents.getURL())&&details.isMainFrame===true&&trustedPage(details.requestingUrl)){callback(permission==='clipboard-sanitized-write'||permission==='fullscreen'||permission==='media'&&(details.securityOrigin==='app://workbench'||details.securityOrigin==='app://workbench/')&&details.mediaTypes?.length>0&&details.mediaTypes.every(type=>type==='audio'));return}if(localWindow(contents)&&trustedPage(contents.getURL()))void mcpDevices.allow(contents,permission,details).then(callback,()=>callback(false));else callback(false)})
+    session.defaultSession.setPermissionCheckHandler((contents,permission,origin,details)=>Boolean(localWindow(contents)&&contents&&trustedPage(contents.getURL())&&details.isMainFrame===true&&trustedPage(details.requestingUrl)&&(origin==='app://workbench'||origin==='app://workbench/')&&(permission==='clipboard-sanitized-write'||permission==='fullscreen'||permission==='media'&&(details.securityOrigin==='app://workbench'||details.securityOrigin==='app://workbench/')&&details.mediaType==='audio')))
     session.defaultSession.on('will-download',(event,item,contents)=>{if(!trustedDownload(item.getURL(),contents,localWindow(contents)?.webContents)){event.preventDefault();return}item.setSaveDialogOptions({title:'保存工作台文件',defaultPath:path.join(app.getPath('downloads'),path.basename(item.getFilename()))})})
     if(app.isPackaged)app.setAsDefaultProtocolClient('nexus')
     protocol.handle('app',createProtocol({...paths,assets:path.join(app.getAppPath(),'assets'),getBackend:()=>backend}))

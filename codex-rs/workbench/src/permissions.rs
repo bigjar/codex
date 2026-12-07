@@ -33,6 +33,7 @@ struct State {
 #[derive(Default)]
 pub struct Registry(Mutex<State>);
 
+#[derive(Default)]
 pub struct Snapshot {
     pub paths: Vec<PathGrant>,
     pub network: bool,
@@ -201,6 +202,7 @@ pub fn local_tool(name: &str) -> bool {
             | "delete_file"
             | "edit_restore"
             | "artifact_edit"
+            | "create_presentation"
             | "run_command"
             | "run_tests"
             | "run_diagnostics"

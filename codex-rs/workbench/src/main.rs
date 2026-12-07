@@ -97,6 +97,7 @@ async fn serve() -> Result<()> {
         );
         return Ok(());
     }
+    init_tracing();
     let desktop_mode = if let Some(token) = desktop_token {
         app.desktop_token
             .set(token)
@@ -158,4 +159,19 @@ async fn serve() -> Result<()> {
         .await?;
     drop(lock);
     Ok(())
+}
+
+fn init_tracing() {
+    use tracing_subscriber::{EnvFilter, fmt};
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        EnvFilter::new(
+            "codex_workbench=info,codex_workbench_store=info,codex_workbench_events=info,warn",
+        )
+    });
+    let _ = fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_target(true)
+        .compact()
+        .try_init();
 }

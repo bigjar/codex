@@ -18,7 +18,7 @@ const alive=pid=>{try{process.kill(pid,0);return true}catch{return false}}
   page.on('pageerror',error=>errors.push(String(error)))
   page.on('request',request=>{if(request.method()==='POST'&&/\/dev\/terminals\?/.test(request.url()))posts.push(request.url())})
   await page.goto(process.env.TEST_BASE_URL,{waitUntil:'networkidle'})
-  await page.getByRole('button',{name:'打开项目文件夹',exact:true}).click();await page.getByLabel('文件夹绝对路径').fill(root);await page.getByRole('dialog').getByRole('button',{name:'打开项目',exact:true}).click();await waitProject(page,path.basename(root))
+  await page.getByRole('button',{name:'打开项目文件夹',exact:true}).click();await require('./ui-navigation.cjs').addProjectFolder(page,root);await page.getByRole('dialog').getByRole('button',{name:'创建项目',exact:true}).click();await waitProject(page,path.basename(root))
   await page.getByLabel('描述你想完成的任务').fill('Shell lifecycle A');await page.getByRole('button',{name:'发送任务',exact:true}).click();await page.getByText('固定模型：任务已处理。',{exact:true}).waitFor();await page.getByRole('button',{name:'停止任务',exact:true}).waitFor({state:'hidden'})
   const readScope=()=>page.locator('[data-shell-scope]').getAttribute('data-shell-scope')
   scope=JSON.parse((await readScope()).slice('nexus:shell:v1:'.length));assert.ok(scope[1])
