@@ -62,8 +62,44 @@ use crate::runtime::Runtime;
 use crate::store::Store;
 use anyhow::Result;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::Instant;
 use tokio::sync::Mutex;
+
+static BOOT_STAGES_ENABLED: AtomicBool = AtomicBool::new(false);
+static BOOT_ORIGIN: OnceLock<Instant> = OnceLock::new();
+
+/// Enable structured `WORKBENCH_BOOT_STAGE={...}` stderr progress lines for
+/// process startup supervision and latency diagnostics.
+pub fn enable_boot_stage_reporting() {
+    let _ = BOOT_ORIGIN.set(Instant::now());
+    BOOT_STAGES_ENABLED.store(true, Ordering::SeqCst);
+}
+
+pub fn emit_boot_stage(stage: &str) {
+    if !BOOT_STAGES_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let elapsed_ms = BOOT_ORIGIN
+        .get()
+        .map(|origin| origin.elapsed().as_millis() as u64)
+        .unwrap_or(0);
+    eprintln!(
+        "WORKBENCH_BOOT_STAGE={}",
+        serde_json::json!({"stage": stage, "elapsed_ms": elapsed_ms})
+    );
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BootTimings {
+    pub sqlite_ms: u64,
+    pub recovery_ms: u64,
+    pub subsystems_ms: u64,
+    pub total_open_ms: u64,
+}
 
 pub struct Workbench {
     /// Trusted host-selected executable; never configurable by an API/model request.
@@ -87,6 +123,7 @@ pub struct Workbench {
     pub default_workspace: PathBuf,
     pub started_at: std::time::Instant,
     pub boot_generation: String,
+    pub boot_timings: BootTimings,
 }
 
 impl Workbench {
@@ -102,21 +139,32 @@ impl Workbench {
         workspace: PathBuf,
         app_server_executable: PathBuf,
     ) -> Result<Arc<Self>> {
+        let open_started = Instant::now();
         anyhow::ensure!(
             app_server_executable.is_absolute() && app_server_executable.is_file(),
             "官方服务程序路径无效"
         );
+        emit_boot_stage("data");
         std::fs::create_dir_all(&data)?;
         let data = data.canonicalize()?;
+        emit_boot_stage("workspace");
         let workspace = workspace.canonicalize()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700))?;
         }
+        emit_boot_stage("sqlite");
+        let sqlite_started = Instant::now();
         let store = Store::open(&data.join("workbench.sqlite"))?;
+        let sqlite_ms = sqlite_started.elapsed().as_millis() as u64;
         let model = ModelSettings::load(&data)?;
+        emit_boot_stage("recovery");
+        let recovery_started = Instant::now();
         let _recovery = recovery::recover_store(&store, &workspace)?;
+        let recovery_ms = recovery_started.elapsed().as_millis() as u64;
+        emit_boot_stage("subsystems");
+        let subsystems_started = Instant::now();
         let computer = computer::ComputerService::restore(
             store.entities("computer_pending")?,
             store.entities("computer_app_grant")?,
@@ -161,9 +209,26 @@ impl Workbench {
             default_workspace: workspace,
             started_at: std::time::Instant::now(),
             boot_generation: uuid::Uuid::new_v4().to_string(),
+            boot_timings: BootTimings {
+                sqlite_ms,
+                recovery_ms,
+                subsystems_ms: 0,
+                total_open_ms: 0,
+            },
         });
         schedules::recover(&app)?;
         computer_history::recover(&app)?;
+        let subsystems_ms = subsystems_started.elapsed().as_millis() as u64;
+        let total_open_ms = open_started.elapsed().as_millis() as u64;
+        let mut app = app;
+        if let Some(inner) = Arc::get_mut(&mut app) {
+            inner.boot_timings = BootTimings {
+                sqlite_ms,
+                recovery_ms,
+                subsystems_ms,
+                total_open_ms,
+            };
+        }
         Ok(app)
     }
 }

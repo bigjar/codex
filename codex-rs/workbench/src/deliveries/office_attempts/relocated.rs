@@ -9,11 +9,11 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 fn denied_script<'a>(command: &'a str, error: &str) -> Option<(&'a str, &'a str)> {
-    static HEADER: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r#"^cat > (/tmp/([a-zA-Z_][a-zA-Z_0-9-]{0,63}\.py)) <<(?:'([A-Za-z_]\w{0,31})'|"([A-Za-z_]\w{0,31})")$"#).unwrap()
+    static HEADER: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+        regex::Regex::new(r#"^cat > (/tmp/([a-zA-Z_][a-zA-Z_0-9-]{0,63}\.py)) <<(?:'([A-Za-z_]\w{0,31})'|"([A-Za-z_]\w{0,31})")$"#).ok()
     });
     let (head, rest) = command.split_once('\n')?;
-    let cap = HEADER.captures(head)?;
+    let cap = HEADER.as_ref()?.captures(head)?;
     let (path, script) = (cap.get(1)?.as_str(), cap.get(2)?.as_str());
     let marker = cap.get(3).or_else(|| cap.get(4))?.as_str();
     let (source, launch) = rest.split_once(&format!("\n{marker}\n"))?;
@@ -83,7 +83,7 @@ pub(super) fn verified(
         || run["arguments"].get("delivery_check").is_some()
         || run["arguments"]["run_in_background"] == true
         || run["arguments"]["sandbox_permissions"] == "require_escalated"
-        || !command_exit(run).is_some_and(|(_, code)| code == 0)
+        || command_exit(run).is_none_or(|(_, code)| code != 0)
         || check["name"] != "artifact_open"
         || check["arguments"].get("delivery_check").is_none()
         || clean["name"] != "delete_file"

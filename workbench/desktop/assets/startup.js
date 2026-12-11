@@ -1,4 +1,4 @@
-function render(state){document.getElementById('status').textContent=state.message || '正在启动工作台…';for(const id of ['retry','data-access'])document.getElementById(id).hidden=state.state!=='offline'}
+function render(state){document.getElementById('status').textContent=state.message || '正在启动工作台…';document.getElementById('retry').hidden=state.state!=='offline';document.getElementById('data-access').hidden=state.state!=='offline'&&!state.waitingPermission}
 window.workbenchDesktop.getInfo().then(render)
 window.workbenchDesktop.onStatus(render)
 document.getElementById('retry').addEventListener('click',()=>window.workbenchDesktop.retryBackend())

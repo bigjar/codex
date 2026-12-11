@@ -1,10 +1,9 @@
-import { ArrowDown, ArrowLeft, ArrowRight, PanelLeft, Sparkles } from 'lucide-react'
+import { ArrowDown, ArrowLeft, ArrowRight, PanelLeft } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useAppearance } from './components/AppearanceSettings'
 import { AppOverlays } from './components/AppOverlays'
 import { ApprovalCard } from './components/ApprovalCard'
 import { AttachmentList } from './components/Attachments'
-import { type Artifact } from './components/ArtifactViewer'
 import { BrowserPanel } from './components/BrowserPanel'
 import { Composer } from './components/Composer'
 import { ComputerPanel } from './components/ComputerPanel'
@@ -13,44 +12,39 @@ import { ConversationScrollbar } from './components/ConversationScrollbar'
 import { FileEditor } from './components/FileEditor'
 import { GitReview } from './components/GitReview'
 import { Integrations } from './components/Integrations'
-import { ChatWindowControls } from './components/KeyboardShortcutsSettings'
-import { LocalEnvironmentEditor } from './components/LocalEnvironment'
 import { McpAppsPanel } from './components/McpApps'
 import { McpElicitationCard } from './components/McpElicitation'
-import { MediaPanel } from './components/MediaPanel'
 import { MessageActions } from './components/MessageActions'
 import { MessageQueue } from './components/MessageQueue'
 import { NavigationRail } from './components/NavigationRail'
 import { UserMessageContent } from './components/PluginMention'
-import { ProjectDirectories, projectApi, type Project } from './components/ProjectFiles'
-import { RemoteHandoff } from './components/RemoteHandoff'
-import { RunHistory } from './components/RunHistory'
+import { projectApi, type Project } from './components/ProjectFiles'
 import { UserQuestionCard } from './components/RunInteraction'
-import { RuntimeOptions } from './components/RuntimeOptions'
 import { ScheduledTaskList } from './components/ScheduledTaskList'
-import { SessionWorkflows } from './components/SessionWorkflows'
 import { SettingsPage, SettingsSidebar } from './components/SettingsPage'
 import { Sidebar } from './components/Sidebar'
 import { consumeProjectPermissionReset, markThreadOpened } from './components/ThreadActions'
-import { ThreadPermissions } from './components/ThreadPermissions'
 import { Trajectory } from './components/Trajectory'
 import { Verification } from './components/Verification'
 import { Welcome } from './components/Welcome'
 import { WorkspaceHeader } from './components/WorkspaceHeader'
 import { WorkspaceShell, type ShellHandle } from './components/WorkspaceShell'
 import { type WorkspaceUtility } from './components/WorkspaceUtilities'
+import { WorkspaceUtilityContent } from './components/WorkspaceUtilityContent'
+import { useChatFileOpener } from './hooks/useChatFileOpener'
 import { useConversationScroll } from './hooks/useConversationScroll'
+import {
+  useDesktopWorkspaceBridge,
+  type BrowserOpenRequest,
+  type ComposerReferenceDraft,
+} from './hooks/useDesktopWorkspaceBridge'
 import { useLiveSync } from './hooks/useLiveSync'
 import { useProjectsState } from './hooks/useProjectsState'
 import { useRunStream } from './hooks/useRunStream'
 import { useScheduledTasksState } from './hooks/useScheduledTasksState'
 import { useWindowNavigation } from './hooks/useWindowNavigation'
-import { attachmentRefs, type AttachmentRef } from './lib/attachments'
-import { openBrowserAddress } from './lib/browser-launcher'
-import { useDesktopCommands } from './lib/desktop-commands'
-import { devApi, devBody } from './lib/developer'
+import { type AttachmentRef } from './lib/attachments'
 import { flushDrafts } from './lib/drafts'
-import type { FileReference } from './lib/file-reference'
 import { useGeneralPreferences } from './lib/general-preferences'
 import { useProjectPlugins } from './lib/integrations'
 import { defaultPermission } from './lib/project-permissions'
@@ -110,44 +104,8 @@ export default function App() {
   const [browserPanelBusy, setBrowserInputBusy] = useState(false)
   const [newTabBusy, setNewTabBusy] = useState(false)
   const [globalVoiceTarget, setGlobalVoiceTarget] = useState<HTMLDivElement | null>(null)
-  const [reference, setReference] = useState<{
-    path?: string
-    text?: string
-    nonce: number
-    attachments?: AttachmentRef[]
-    replace?: boolean
-  }>()
-  const [artifactRequest, setArtifactRequest] = useState<{
-    path: string
-    nonce: number
-    line?: number
-    column?: number
-  }>()
-  const [searchFileRequest, setSearchFileRequest] = useState<{
-    projectId: string
-    path: string
-    nonce: number
-    line?: number
-    column?: number
-  }>()
-  const [fileReviewRequest, setFileReviewRequest] = useState<{
-    project: string
-    thread: string | null
-    path: string
-    nonce: number
-  } | null>(null)
-  const [fileImage, setFileImage] = useState<{ owner: string; url: string; name: string }>()
-  const [verifiedPreview, setVerifiedPreview] = useState<{
-    owner: string
-    name: string
-    artifact?: Artifact
-    text?: string
-  }>()
-  const [browserRequest, setBrowserRequest] = useState<{
-    threadId: string | null
-    nonce: number
-    newTabId?: string
-  }>()
+  const [reference, setReference] = useState<ComposerReferenceDraft>()
+  const [browserRequest, setBrowserRequest] = useState<BrowserOpenRequest>()
   const [messageRetry, setMessageRetry] = useState<{
     message: ConversationMessage
     regenerate: boolean
@@ -165,13 +123,27 @@ export default function App() {
   const activeIdRef = useRef<string | null>(null)
   const browserRequestSeq = useRef(0)
   const browserAutoOpenRef = useRef(true)
-  const newTabNavigation = useRef(false)
-  const pendingBrowserThread = useRef<{ owner: string; id: string } | null>(null)
-  const fileOpenSequence = useRef(0)
-  const fileOpenOwner = useRef('')
-  fileOpenOwner.current = JSON.stringify([runOptions.workspace_id, activeId])
-  const currentFileImage = fileImage?.owner === fileOpenOwner.current ? fileImage : undefined
-  const currentVerifiedPreview = verifiedPreview?.owner === fileOpenOwner.current ? verifiedPreview : undefined
+
+  const {
+    artifactRequest,
+    setArtifactRequest,
+    setSearchFileRequest,
+    fileReviewRequest,
+    setFileReviewRequest,
+    setFileImage,
+    setVerifiedPreview,
+    currentFileImage,
+    currentVerifiedPreview,
+    fileOpenOwner,
+    openChatFile,
+  } = useChatFileOpener({
+    workspaceId: runOptions.workspace_id,
+    activeId,
+    editorDirty,
+    loadingThread,
+    shellRef,
+    onError: setError,
+  })
 
   // Domain hooks
   const selectThreadRef = useRef<(id: string) => Promise<void>>(async () => {})
@@ -341,61 +313,6 @@ export default function App() {
     followBottomRef.current = true
     setShowJumpToBottom(false)
   }
-
-  useEffect(() => {
-    chatStorage().setItem('agent-project', runOptions.workspace_id)
-  }, [runOptions.workspace_id])
-
-  useEffect(() => {
-    const open = () => {
-      const modal = document.querySelector('dialog[open],.project-overlay')
-      if (!modal || modal.classList.contains('command-search')) setSearchOpen(true)
-    }
-    window.addEventListener('nexus:search-chats', open)
-    return () => window.removeEventListener('nexus:search-chats', open)
-  }, [])
-
-  useEffect(() => {
-    return () => {
-      if (fileImage) URL.revokeObjectURL(fileImage.url)
-    }
-  }, [fileImage])
-
-  useEffect(() => {
-    fileOpenSequence.current++
-    setFileImage(undefined)
-    setVerifiedPreview(undefined)
-  }, [runOptions.workspace_id, activeId])
-
-  useEffect(() => {
-    const query = window.matchMedia('(max-width: 820px)')
-    const adapt = () => {
-      if (!window.workbenchDesktop && query.matches) setSidebarCollapsed(true)
-    }
-    query.addEventListener('change', adapt)
-    return () => query.removeEventListener('change', adapt)
-  }, [])
-
-  useEffect(
-    () =>
-      window.workbenchDesktop?.onOpenProject(() => {
-        if (!browserInputBusy && !loadingThread) setProjectDialog(true)
-      }),
-    [browserInputBusy, loadingThread],
-  )
-
-  useEffect(
-    () =>
-      window.workbenchDesktop?.onBeforeQuit?.(async () => {
-        try {
-          await flushDrafts()
-          return true
-        } catch {
-          return false
-        }
-      }),
-    [],
-  )
 
   const previouslyRunning = useRef(false)
   useEffect(() => {
@@ -588,296 +505,81 @@ export default function App() {
     return id
   }
 
-  useEffect(() => {
-    let live = true
-    void (async () => {
-      const requested = new URLSearchParams(location.search).get('thread')
-      if (requested) {
-        await selectThreadRef.current(requested)
-        return
-      }
-      const info = await window.workbenchDesktop?.getInfo()
-      if (!live) return
-      if (info?.initialThread) {
-        await selectThreadRef.current(info.initialThread)
-        return
-      }
-      if (info?.windowMode === 'quick') {
-        await newProjectless()
-        return
-      }
-      const last = chatStorage().getItem('agent-thread')
-      if (last) await selectThreadRef.current(last)
-    })()
-      .catch((err) => {
-        if (live) setError(String(err))
-      })
-      .finally(() => {
-        if (live) setNavigationReady(true)
-      })
-    return () => {
-      live = false
-      controllerRef.current?.abort()
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
-
-  useEffect(
-    () => window.workbenchDesktop?.onOpenThread?.((id) => void selectThreadRef.current(id)),
-    [],
-  )
-
-  const ensureVoiceThread = async () => {
-    if (activeIdRef.current) {
-      requestAnimationFrame(() => window.dispatchEvent(new Event('nexus:start-voice')))
-      return activeIdRef.current
-    }
-    const id = `thread-${crypto.randomUUID()}`
-    const response = await fetch('/api/threads', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ id, workspace_id: runOptions.workspace_id }),
-    })
-    const thread = await response.json()
-    if (!response.ok) throw Error(thread.detail || '无法创建聊天')
-    activate(id)
-    setThreads((current) => [formatThread(thread), ...current.filter((t) => t.id !== id)])
-    requestAnimationFrame(() =>
-      requestAnimationFrame(() => window.dispatchEvent(new Event('nexus:start-voice'))),
-    )
-    return id
-  }
-
-  const navigateNewTab = async (url: string, newTabId: string) => {
-    if (newTabNavigation.current || browserInputBusy || running || loadingThread || workflowBusy) {
-      throw Error('请等待当前操作结束')
-    }
-    const projectId = runOptions.workspace_id
-    const owner = fileOpenOwner.current
-    const originalThread = activeIdRef.current
-    const isCurrent = () => fileOpenOwner.current === owner && activeIdRef.current === originalThread
-    newTabNavigation.current = true
-    setNewTabBusy(true)
-    try {
-      let id = originalThread
-      if (!id) {
-        await flushDrafts()
-        if (!isCurrent()) return
-        if (pendingBrowserThread.current?.owner === owner) {
-          id = pendingBrowserThread.current.id
-        } else {
-          id = `thread-${crypto.randomUUID()}`
-          const response = await fetch('/api/threads', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id, workspace_id: projectId }),
-          })
-          const thread = await response.json()
-          if (!response.ok) throw Error(thread.detail || '无法创建聊天')
-          const item = formatThread(thread)
-          setThreads((current) => [item, ...current.filter((t) => t.id !== item.id)])
-          pendingBrowserThread.current = { owner, id }
-        }
-      }
-      if (!isCurrent()) return
-      await openBrowserAddress(projectId, id, url)
-      if (!isCurrent()) return
-      if (!originalThread) {
-        pendingBrowserThread.current = null
-        activate(id)
-      }
-      setBrowserRequest({
-        threadId: id,
-        nonce: ++browserRequestSeq.current,
-        newTabId: originalThread ? newTabId : undefined,
-      })
-    } finally {
-      newTabNavigation.current = false
-      setNewTabBusy(false)
-    }
-  }
-
-  useDesktopCommands((command) => {
-    void (async () => {
-      if (command.command === 'new-chat') {
-        newThread()
-        return
-      }
-      if (command.command === 'search') {
-        leaveSettings()
-        setManagementView(null)
-        window.dispatchEvent(new Event('nexus:search-chats'))
-        return
-      }
-      if (command.command === 'terminal') {
-        shellRef.current?.open('terminal')
-        return
-      }
-      if (command.command === 'voice') {
-        await ensureVoiceThread()
-        return
-      }
-      if (command.command === 'appshot') {
-        const quick = command.appshotDestination === 'quick'
-        const id = quick
-          ? await newProjectless(true)
-          : command.appshotDestination === 'new' || !activeIdRef.current
-            ? await newProjectless()
-            : activeIdRef.current
-        const project = (await fetchThread(id)).thread.workspace_id || runOptions.workspace_id
-        const call = async (action: string, body: unknown) => {
-          const response = await fetch(`/api/computer/${encodeURIComponent(id)}/${action}`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ workspace_id: project, ...(body as object) }),
-          })
-          const value = await response.json()
-          if (!response.ok) throw Error(value.detail || '前台画面采集失败')
-          return value
-        }
-        try {
-          const inspected = await call('frontmost', {})
-          const snapshot = inspected.result || inspected
-          const ref = await call('reference', {
-            app_id: snapshot.app_id,
-            window_id: snapshot.window_id,
-            revision: snapshot.revision,
-          })
-          if (quick) {
-            const scope = { projectId: project, threadId: id }
-            const prior = await devApi(scope, 'drafts/composer')
-            const data = {
-              ...(prior.data || {}),
-              text: prior.data?.text ? `${prior.data.text}\n${ref.context}` : ref.context,
-              plugins: prior.data?.plugins || [],
-              attachments: [...(prior.data?.attachments || []), ...attachmentRefs(ref.attachments)],
-            }
-            await devApi(scope, 'drafts/composer', {
-              ...devBody(scope, { root: prior.root, revision: prior.revision, data }),
-              method: 'PUT',
-            })
-            await window.workbenchDesktop?.openChatWindow?.({ mode: 'quick', threadId: id })
-          } else {
-            setReference({
-              text: ref.context,
-              attachments: attachmentRefs(ref.attachments),
-              nonce: Date.now(),
-            })
-          }
-        } catch (err) {
-          if (quick) await window.workbenchDesktop?.openChatWindow?.({ mode: 'quick', threadId: id })
-          else setComputerPanelOpen(true)
-          throw err
-        } finally {
-          if (!quick) await window.workbenchDesktop?.showWindow?.()
-        }
-      }
-    })().catch((err) => setError(String(err)))
+  const { ensureVoiceThread, navigateNewTab } = useDesktopWorkspaceBridge({
+    workspaceId: runOptions.workspace_id,
+    browserInputBusy,
+    running,
+    loadingThread,
+    workflowBusy,
+    activeIdRef,
+    controllerRef,
+    fileOpenOwnerRef: fileOpenOwner,
+    browserRequestSeqRef: browserRequestSeq,
+    shellRef,
+    selectThreadRef,
+    activate,
+    newThread,
+    newProjectless,
+    leaveSettings,
+    setManagementView,
+    setNavigationReady,
+    setSidebarCollapsed,
+    setProjectDialog,
+    setSearchOpen,
+    setNewTabBusy,
+    setBrowserRequest,
+    setComputerPanelOpen,
+    setReference,
+    setThreads,
+    setError,
   })
-
-  useEffect(() => {
-    const open = (event: Event) => {
-      const detail = (event as CustomEvent<string | { threadId: string }>).detail
-      const id = typeof detail === 'string' ? detail : detail?.threadId
-      if (id) void selectThreadRef.current(id)
-    }
-    window.addEventListener('nexus:voice-open-thread', open)
-    return () => window.removeEventListener('nexus:voice-open-thread', open)
-  }, [])
 
   const developerPending = runOptions.isolation === 'worktree' && !runOptions.workspace
 
-  useEffect(() => {
-    const receive = (event: Event) => {
-      const detail = (
-        event as CustomEvent<{
-          projectId: string
-          threadId: string | null
-          text: string
-          attachments?: AttachmentRef[]
-        }>
-      ).detail
-      if (detail?.projectId === runOptions.workspace_id && detail.threadId === activeIdRef.current) {
-        setReference({ text: detail.text, attachments: detail.attachments, nonce: Date.now() })
-      }
-    }
-    window.addEventListener('nexus:artifact-annotation', receive)
-    return () => window.removeEventListener('nexus:artifact-annotation', receive)
-  }, [runOptions.workspace_id])
-
-  useEffect(() => {
-    if (!searchFileRequest) return
-    if (searchFileRequest.projectId !== runOptions.workspace_id) {
-      setSearchFileRequest(undefined)
-      return
-    }
-    if (loadingThread) return
-    setArtifactRequest(searchFileRequest)
-    shellRef.current?.open('editor')
-    setSearchFileRequest(undefined)
-  }, [searchFileRequest, runOptions.workspace_id, loadingThread])
-
-  const openChatFile = useCallback(
-    async (fileRef: FileReference) => {
-      if (editorDirty) {
-        setError('请先保存或关闭当前文件草稿，再打开交付文件。')
-        return
-      }
-      const owner = fileOpenOwner.current
-      const sequence = ++fileOpenSequence.current
-      const query = {
-        path: fileRef.path,
-        ...(fileRef.runId ? { run_id: fileRef.runId } : {}),
-        ...(fileRef.verifiedSha256 ? { verified_sha256: fileRef.verifiedSha256 } : {}),
-      }
-      const scope = { projectId: runOptions.workspace_id, threadId: activeId }
-      const isCurrent = () => fileOpenOwner.current === owner && sequence === fileOpenSequence.current
-      try {
-        const target = await devApi(scope, 'file-target', undefined, query)
-        if (!isCurrent()) return
-        if (fileRef.download || target.kind === 'binary' || target.kind === 'image') {
-          const file = await devApi(scope, 'file-download', undefined, {
-            ...query,
-            version: target.version,
-          })
-          if (!isCurrent()) return
-          const bytes = Uint8Array.from(atob(file.data), (c) => c.charCodeAt(0))
-          const url = URL.createObjectURL(new Blob([bytes], { type: file.mime_type }))
-          if (target.kind === 'image' && !fileRef.download) {
-            setFileImage({ owner, url, name: file.name })
-          } else {
-            const anchor = document.createElement('a')
-            anchor.href = url
-            anchor.download = file.name
-            anchor.click()
-            setTimeout(() => URL.revokeObjectURL(url), 1000)
-          }
-        } else if (fileRef.verifiedSha256) {
-          const artifact = target.kind === 'artifact'
-          const data = await devApi(scope, artifact ? 'artifacts' : 'files', undefined, { path: target.path })
-          if (!isCurrent()) return
-          if (data.version !== fileRef.verifiedSha256) throw Error('文件已变化，请刷新验收记录后再打开。')
-          setVerifiedPreview({ owner, name: target.name, ...(artifact ? { artifact: data } : { text: data.content }) })
-        } else {
-          setArtifactRequest({
-            path: target.path,
-            line: fileRef.line,
-            column: fileRef.column,
-            nonce: performance.now(),
-          })
-          shellRef.current?.open('editor')
+  const findModelOption = (info: ModelInfo, requested: string | null | undefined) => {
+    if (!requested) return undefined
+    const sep = requested.indexOf('::')
+    if (sep > 0) {
+      const pid = requested.slice(0, sep)
+      const mid = requested.slice(sep + 2)
+      const provider = info.providers?.find((item) => item.id === pid)
+      const found = provider?.models.find((item) => item.model === mid)
+      if (found) {
+        return {
+          ...found,
+          supports_images: found.supports_images ?? provider?.supports_images,
         }
-      } catch (caught) {
-        if (isCurrent()) setError(`无法打开交付文件：${String(caught)}`)
       }
-    },
-    [runOptions.workspace_id, activeId, editorDirty],
-  )
+      return info.variants?.find((item) => item.provider_id === pid && item.model === mid)
+    }
+    if (requested === info.model) {
+      return { model: info.model, supports_images: info.supports_images }
+    }
+    for (const provider of info.providers || []) {
+      const found = provider.models.find((item) => item.model === requested)
+      if (found) {
+        return {
+          ...found,
+          supports_images: found.supports_images ?? provider.supports_images,
+        }
+      }
+    }
+    return info.variants?.find((model) => model.model === requested)
+  }
+
+  const handleModelSaved = (model: ModelInfo) => {
+    setModelInfo(model)
+    setRunOptions((current) =>
+      !current.model || current.model === model.model || Boolean(findModelOption(model, current.model))
+        ? current
+        : { ...current, model: null },
+    )
+  }
 
   const currentProject = projects.find((project) => project.id === runOptions.workspace_id)
   const selectedVariant =
     runOptions.model && runOptions.model !== modelInfo.model
-      ? modelInfo.variants?.find((model) => model.model === runOptions.model)
+      ? findModelOption(modelInfo, runOptions.model)
       : undefined
   const selectedSupportsImages = selectedVariant?.supports_images ?? modelInfo.supports_images
   const latestMessage = messages.at(-1)
@@ -903,148 +605,40 @@ export default function App() {
     </div>
   ) : null
 
-  const utilityContent = (tab: WorkspaceUtility) => {
-    if (tab === 'task') {
-      return (
-        <>
-          <ThreadPermissions key={activeId || 'new'} threadId={activeId} />
-          <RuntimeOptions
-            embedded
-            key={`settings:${projects.map((p) => p.id).join()}:${JSON.stringify([
-              modelInfo.model,
-              modelInfo.variants,
-              modelInfo.agent_model_selection,
-            ])}`}
-            projectless={currentProject?.projectless}
-            value={runOptions}
-            onChange={setRunOptions}
-            running={running}
-            bound={messages.length > 0}
-          />
-          <div className="composer-task-mode">
-            <strong>工具执行方式</strong>
-            <p>直接调用工具，或使用受限程序编排多步工具；两者沿用当前权限和审批。</p>
-            <button
-              type="button"
-              className="mode-button"
-              disabled={running}
-              onClick={() => setExecutionMode(executionMode === 'ptc' ? 'native' : 'ptc')}
-            >
-              <Sparkles size={15} />
-              {executionMode === 'ptc' ? 'PTC 程序调用' : '原生工具调用'}
-            </button>
-          </div>
-        </>
-      )
-    }
-    if (tab === 'project') {
-      return currentProject ? (
-        <ProjectDirectories
-          embedded
-          key={currentProject.id}
-          project={currentProject}
-          onChanged={async (changed) => {
-            await refreshProjects()
-            if (changed) {
-              newThread(currentProject.id)
-              setWorkflowEpoch((v) => v + 1)
-            }
-          }}
-          disabled={running || loadingThread || editorDirty}
-        />
-      ) : (
-        <p>请先打开项目文件夹。</p>
-      )
-    }
-    if (tab === 'environment') {
-      return (
-        <LocalEnvironmentEditor
-          embedded
-          key={runOptions.workspace_id + activeId}
-          scope={{ projectId: runOptions.workspace_id, threadId: activeId }}
-          disabled={running || loadingThread || editorDirty}
-        />
-      )
-    }
-    if (tab === 'history') {
-      return (
-        <RunHistory
-          embedded
-          visible={utility === 'history'}
-          threadId={activeId}
-          running={running}
-          onFollow={(id, resume) => {
-            setUtility(null)
-            void connectRun(id, resume)
-          }}
-          onInspect={(id) => {
-            setUtility(null)
-            void inspectRun(id)
-          }}
-        />
-      )
-    }
-    if (tab === 'workflow') {
-      return (
-        <>
-          <ChatWindowControls threadId={activeId} />
-          {activeId ? (
-            <SessionWorkflows
-              embedded
-              key={activeId + workflowEpoch}
-              threadId={activeId}
-              isolation={runOptions.isolation === 'worktree' ? 'worktree' : 'shared'}
-              onCompact={async () => {
-                setUtility(null)
-                await run('压缩当前会话上下文，保留原始运行和证据。', undefined, 'compact')
-              }}
-              disabled={running || loadingThread || editorDirty || browserInputBusy}
-              onBusy={setWorkflowBusy}
-              onChanged={async (id) => {
-                await refreshThreads()
-                if (activeIdRef.current === activeId) {
-                  resetRun()
-                  await selectThread(id)
-                  setUtility(null)
-                  setWorkflowEpoch((value) => value + 1)
-                }
-              }}
-            />
-          ) : (
-            <p>创建聊天后可使用会话操作。</p>
-          )}
-        </>
-      )
-    }
-    if (tab === 'remote') {
-      return activeId ? (
-        <RemoteHandoff
-          embedded
-          key={activeId}
-          threadId={activeId}
-          disabled={running || loadingThread || editorDirty || browserInputBusy}
-          onBusy={setWorkflowBusy}
-        />
-      ) : (
-        <p>创建聊天后可预览远程交接。</p>
-      )
-    }
-    return (
-      <MediaPanel
-        embedded
-        visible={utility === 'media'}
-        key={runOptions.workspace_id + activeId}
-        projectId={runOptions.workspace_id}
-        threadId={activeId}
-        disabled={browserInputBusy || running || loadingThread || workflowBusy}
-        onTranscript={(text) => setReference({ text, nonce: Date.now() })}
-        onReference={(text, attachments) => setReference({ text, attachments, nonce: Date.now() })}
-        assistantText={
-          [...messages].reverse().find((message) => message.role === 'assistant')?.content
-        }
-      />
-    )
-  }
+  const utilityContent = (tab: WorkspaceUtility) => (
+    <WorkspaceUtilityContent
+      tab={tab}
+      utility={utility}
+      activeId={activeId}
+      activeIdRef={activeIdRef}
+      projects={projects}
+      currentProject={currentProject}
+      modelInfo={modelInfo}
+      runOptions={runOptions}
+      setRunOptions={setRunOptions}
+      executionMode={executionMode}
+      setExecutionMode={setExecutionMode}
+      messages={messages}
+      running={running}
+      loadingThread={loadingThread}
+      editorDirty={editorDirty}
+      browserInputBusy={browserInputBusy}
+      workflowBusy={workflowBusy}
+      workflowEpoch={workflowEpoch}
+      setWorkflowBusy={setWorkflowBusy}
+      setWorkflowEpoch={setWorkflowEpoch}
+      setUtility={setUtility}
+      refreshProjects={refreshProjects}
+      refreshThreads={refreshThreads}
+      newThread={newThread}
+      selectThread={selectThread}
+      resetRun={resetRun}
+      connectRun={connectRun}
+      inspectRun={inspectRun}
+      onCompact={() => run('压缩当前会话上下文，保留原始运行和证据。', undefined, 'compact')}
+      onReference={setReference}
+    />
+  )
 
   return (
     <main
@@ -1194,8 +788,8 @@ export default function App() {
               <SettingsPage
                 visible={Boolean(settingsSection)}
                 section={settingsSection || lastSettingsSection.current}
-                modelInfo={modelInfo}
-                onModelSettings={() => setModelSettingsOpen(true)}
+                running={running}
+                onModelSaved={handleModelSaved}
                 scope={{ projectId: runOptions.workspace_id, threadId: activeId }}
                 onHistoryReferenced={(scope) => {
                   if (
@@ -1665,16 +1259,7 @@ export default function App() {
         }}
         modelSettingsOpen={modelSettingsOpen}
         onCloseModelSettings={() => setModelSettingsOpen(false)}
-        onModelSaved={(model) => {
-          setModelInfo(model)
-          setRunOptions((current) =>
-            !current.model ||
-            current.model === model.model ||
-            model.variants?.some((variant) => variant.model === current.model)
-              ? current
-              : { ...current, model: null },
-          )
-        }}
+        onModelSaved={handleModelSaved}
         messageRetry={messageRetry}
         onCloseMessageRetry={() => setMessageRetry(null)}
         onPreparedRetry={async (threadId, text, attachments) => {

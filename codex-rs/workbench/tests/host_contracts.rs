@@ -769,3 +769,201 @@ async fn settings_deep_links_reload_the_application_without_shadowing_api() -> R
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn multi_provider_discover_test_and_save_contracts() -> Result<()> {
+    use axum::{Json, Router, http::HeaderMap, routing};
+    use std::sync::Mutex;
+
+    let seen_auth = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let auth_models = seen_auth.clone();
+    let auth_chat = seen_auth.clone();
+    let mock = Router::new()
+        .route(
+            "/v1/models",
+            routing::get(move |headers: HeaderMap| {
+                let auth_models = auth_models.clone();
+                async move {
+                    auth_models.lock().unwrap().push(
+                        headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .map(String::from),
+                    );
+                    Json(json!({
+                        "data": [
+                            {"id": "alpha-2", "owned_by": "mock"},
+                            {"id": "alpha-1", "owned_by": "mock"}
+                        ]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            routing::post(move |headers: HeaderMap| {
+                let auth_chat = auth_chat.clone();
+                async move {
+                    auth_chat.lock().unwrap().push(
+                        headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .map(String::from),
+                    );
+                    Json(json!({
+                        "id": "chatcmpl-test",
+                        "choices": [{"message": {"role": "assistant", "content": "ok"}}]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1/responses",
+            routing::post(|| async {
+                Json(json!({"id": "resp-test", "output": []}))
+            }),
+        )
+        .route(
+            "/other/models",
+            routing::get(move |headers: HeaderMap| async move {
+                Json(json!({
+                    "models": [{
+                        "name": if headers.contains_key("authorization") { "leaked-key" } else { "qwen3:8b" }
+                    }]
+                }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock).await;
+    });
+    let base_v1 = format!("http://{addr}/v1");
+    let other_base = format!("http://{addr}/other");
+
+    let (_temp, app) = fixture()?;
+    let router = codex_workbench::api::router(app.clone(), "missing".into());
+    let send = |method: &str, uri: &str, body: Value| {
+        router.clone().oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+
+    // Invalid URL rejected before network I/O.
+    let bad = send(
+        "POST",
+        "/api/model-settings/discover",
+        json!({"base_url": "ftp://invalid.example/v1"}),
+    )
+    .await?;
+    assert_eq!(bad.status(), 400);
+
+    // Pre-save discover with explicit API key.
+    let disc = send(
+        "POST",
+        "/api/model-settings/discover",
+        json!({"base_url": base_v1, "api_key": "secret-discover-key"}),
+    )
+    .await?;
+    assert_eq!(disc.status(), 200);
+    let disc_body: Value = serde_json::from_slice(&to_bytes(disc.into_body(), 100_000).await?)?;
+    assert_eq!(disc_body["models"][0]["id"], "alpha-1");
+    assert_eq!(disc_body["models"][1]["id"], "alpha-2");
+    assert!(!disc_body.to_string().contains("secret-discover-key"));
+
+    // Pre-save test connection for chat and responses.
+    for protocol in ["chat", "responses"] {
+        let tested = send(
+            "POST",
+            "/api/model-settings/test",
+            json!({
+                "base_url": base_v1,
+                "api_key": "secret-test-key",
+                "model": "alpha-1",
+                "protocol": protocol
+            }),
+        )
+        .await?;
+        assert_eq!(tested.status(), 200, "{protocol}");
+        let body: Value = serde_json::from_slice(&to_bytes(tested.into_body(), 100_000).await?)?;
+        assert_eq!(body["ok"], true, "{body}");
+        assert!(!body.to_string().contains("secret-test-key"));
+    }
+
+    // Save two providers via multi_provider payload.
+    let saved = send(
+        "PUT",
+        "/api/model-settings",
+        json!({
+            "multi_provider": true,
+            "default_provider_id": "p-alpha",
+            "model": "alpha-1",
+            "agent_model_selection": true,
+            "providers": [
+                {
+                    "id": "p-alpha",
+                    "name": "Alpha",
+                    "base_url": base_v1,
+                    "api_key": "stored-alpha-secret",
+                    "protocol": "chat",
+                    "models": [{"model": "alpha-1"}, {"model": "alpha-2"}]
+                },
+                {
+                    "id": "p-beta",
+                    "name": "Beta",
+                    "base_url": other_base,
+                    "api_key": "stored-beta-secret",
+                    "protocol": "responses",
+                    "models": [{"model": "qwen3:8b"}]
+                }
+            ]
+        }),
+    )
+    .await?;
+    assert_eq!(saved.status(), 200);
+    let saved_body: Value = serde_json::from_slice(&to_bytes(saved.into_body(), 100_000).await?)?;
+    let serialized = saved_body.to_string();
+    assert!(!serialized.contains("stored-alpha-secret"));
+    assert!(!serialized.contains("stored-beta-secret"));
+    assert_eq!(saved_body["providers"].as_array().unwrap().len(), 2);
+    assert_eq!(saved_body["default_provider_id"], "p-alpha");
+
+    // Stored key is reused on exact (provider_id, base_url) match...
+    seen_auth.lock().unwrap().clear();
+    let reuse = send(
+        "POST",
+        "/api/model-settings/discover",
+        json!({"provider_id": "p-alpha", "base_url": base_v1}),
+    )
+    .await?;
+    assert_eq!(reuse.status(), 200);
+    assert_eq!(
+        seen_auth
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .flatten()
+            .as_deref(),
+        Some("Bearer stored-alpha-secret")
+    );
+
+    // ...and NEVER reused when base_url points to a different endpoint.
+    let diff = send(
+        "POST",
+        "/api/model-settings/discover",
+        json!({"provider_id": "p-alpha", "base_url": other_base}),
+    )
+    .await?;
+    assert_eq!(diff.status(), 200);
+    let diff_body: Value = serde_json::from_slice(&to_bytes(diff.into_body(), 100_000).await?)?;
+    assert_eq!(diff_body["models"][0]["id"], "qwen3:8b");
+
+    server.abort();
+    Ok(())
+}

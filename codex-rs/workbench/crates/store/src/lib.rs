@@ -103,6 +103,53 @@ impl Store {
         })
     }
 
+    pub fn has_any_entity(&self, kind: &str) -> Result<bool> {
+        self.read(|c| {
+            let exists: i64 = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM entities WHERE kind=? LIMIT 1)",
+                [kind],
+                |r| r.get(0),
+            )?;
+            Ok(exists != 0)
+        })
+    }
+
+    /// Fetch only entities whose top-level JSON `field` matches one of `values`.
+    /// Avoids deserializing completed historical entities during startup recovery.
+    pub fn entities_with_field_in(
+        &self,
+        kind: &str,
+        field: &str,
+        values: &[&str],
+    ) -> Result<Vec<Value>> {
+        ensure!(
+            !field.is_empty()
+                && field
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "无效实体过滤字段"
+        );
+        if values.is_empty() {
+            return Ok(Vec::new());
+        }
+        let json_path = format!("$.{field}");
+        let placeholders = std::iter::repeat_n("?", values.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT value FROM entities WHERE kind=? AND json_extract(value, ?) IN ({placeholders}) ORDER BY rowid"
+        );
+        self.read(|c| {
+            let mut stmt = c.prepare(&sql)?;
+            let mut bind: Vec<&str> = Vec::with_capacity(values.len() + 2);
+            bind.push(kind);
+            bind.push(&json_path);
+            bind.extend_from_slice(values);
+            let rows = stmt.query_map(params_from_iter(bind), |r| r.get::<_, String>(0))?;
+            rows.map(|s| Ok(serde_json::from_str(&s?)?)).collect()
+        })
+    }
+
     pub fn activity(&self) -> Result<Value> {
         self.read(|c| {
             let (runs, tokens, peak, longest) = c.query_row(

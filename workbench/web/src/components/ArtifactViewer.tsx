@@ -71,9 +71,10 @@ export function ArtifactViewer({scope,path,disabled,onDirty,onReference,previewA
  async function reload(){if(sourceDirty&&!window.confirm('重新读取会替换当前产物草稿，继续？'))return;setBusy(true);setError('');try{const result:Artifact=await devApi(scope,'artifacts',undefined,{path});if(!visible())return;if(sourceDirty)await personal.clear(personal.data);if(!visible())return;await personal.start();if(!visible())return;setSourceVersion(result.version);setSaved(editableData(result));setArtifact(personal.data&&!personal.sourceChanged&&personal.data.version===result.version?restoreArtifactDraft(result,personal.data):result)}catch(e){if(visible())setError(String(e))}finally{if(visible())setBusy(false)}}
  async function exportText(){if(!artifact)return;setBusy(true);setError('');try{await devApi(scope,'artifacts/export',devBody(scope,{root:artifact.root,path,version:artifact.version,target}));if(visible())setNotice(`已导出 ${target}`)}catch(e){if(visible())setError(String(e))}finally{if(visible())setBusy(false)}}
  const workbook=artifact?.format==='xlsx'
+ const docx=artifact?.format==='docx'
  const slides=artifact?.format==='pptx'&&!!artifact.structure?.sections.length
  const html=artifact?.kind==='html'
- const focused=workbook||slides||html
+ const focused=workbook||docx||slides||html
  const editDisabled=busy||disabled||sharedActive||!artifact?.editable||!personal.ready||recoveryConflict
  const saveDisabled=!sourceDirty||busy||disabled||sharedActive||!personal.ready||recoveryConflict
  const [toolsOpen,setToolsOpen]=useState(false)
@@ -119,7 +120,7 @@ export function ArtifactViewer({scope,path,disabled,onDirty,onReference,previewA
    {workbook&&editing?calculateButton:null}
    {editing||sourceDirty?saveButton:null}
    <ActionMenu className="artifact-preview-menu" label="产物操作" actions={[
-    ...(workbook&&!editing?[{id:'edit',label:'编辑文字',disabled:editDisabled,onSelect:()=>setEditing(true)}]:[]),
+    ...((workbook||docx)&&!editing?[{id:'edit',label:'编辑文字',disabled:editDisabled,onSelect:()=>setEditing(true)}]:[]),
     {id:'reference',label:'引用到提问',onSelect:()=>onReference(path)},
     {id:'download',label:'下载原文件',disabled:!artifact.data,onSelect:()=>download(artifact)},
     {id:'reload',label:'重新读取',disabled:busy||sharedActive,onSelect:()=>void reload()},

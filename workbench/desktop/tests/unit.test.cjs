@@ -5,10 +5,10 @@ const os=require('node:os')
 const path=require('node:path')
 const {parseArgs,externalUrl,trustedPage,saveSettings,readSettings}=require('../src/config.cjs')
 const {createProtocol}=require('../src/protocol.cjs')
-const {MANIFEST,sourceIdentity,referenceIdentity,createBuildManifest,readBuildIdentity}=require('../src/build-identity.cjs')
+const {MANIFEST,sourceIdentity,referenceIdentity,createBuildManifest,readBuildIdentity,readBuildIdentityAsync}=require('../src/build-identity.cjs')
 const {execFileSync}=require('node:child_process')
 const {writeBuildReceipt,verifyBuildReceipt}=require('../src/build-receipt.cjs')
-const {backendEnvironment}=require('../src/backend.cjs')
+const {BackendHost,backendEnvironment,backendEnvironmentAsync,isMacProtectedPath,parseBootStageLine}=require('../src/backend.cjs')
 const {pickDirectory}=require('../src/data-access.cjs')
 
 test('data recovery selects only the configured existing directory and never changes bindings',async()=>{
@@ -179,4 +179,62 @@ test('source identity captures dirty/untracked product inputs without runtime da
     await fs.writeFile(reference,JSON.stringify({version:'bad',asarSha256:'invalid'}))
     assert.throws(()=>referenceIdentity(reference),/Invalid reference/)
   }finally{await fs.rm(temp,{recursive:true,force:true})}
+})
+test('async build identity matches sync verification without blocking',async()=>{
+  const temp=await fs.mkdtemp(path.join(os.tmpdir(),'workbench-desktop-async-build-'))
+  const runtime=path.join(temp,'workbench'),appAsar=path.join(temp,'app.asar')
+  const helper='computer-use/NEXUS Computer Use.app/Contents/MacOS/nexus-computer-use'
+  try {
+    for(const file of ['web/index.html','web/assets/main.js','codex-workbench','browser/dist/server.js','browser/package-lock.json','runtime.json',helper]){await fs.mkdir(path.dirname(path.join(runtime,file)),{recursive:true});await fs.writeFile(path.join(runtime,file),file)}
+    await fs.writeFile(appAsar,'desktop source archive')
+    const manifest=createBuildManifest({runtime,appAsar,source:{revision:'fixture',dirty:false,sha256:'fixture',fileCount:1},version:'0.6.16',profile:'release'})
+    await fs.writeFile(path.join(runtime,MANIFEST),JSON.stringify(manifest))
+    const syncRes=readBuildIdentity(runtime,appAsar,true)
+    const asyncRes=await readBuildIdentityAsync(runtime,appAsar,true)
+    assert.deepEqual(asyncRes,syncRes)
+    assert.equal(asyncRes.verification,'verified')
+    await fs.appendFile(path.join(runtime,'codex-workbench'),'tampered')
+    const mismatch=await readBuildIdentityAsync(runtime,appAsar,true)
+    assert.equal(mismatch.verification,'mismatch')
+    assert.match(mismatch.reason,/kernelSha256/)
+    assert.deepEqual(await readBuildIdentityAsync(runtime,appAsar,false),{verification:'development'})
+  }finally{await fs.rm(temp,{recursive:true,force:true})}
+})
+test('backend startup detects macOS protected paths, parses boot stages and extends timeout during TCC wait',async()=>{
+  assert.equal(isMacProtectedPath('/Users/alice/Documents/NEXUS','/Users/alice','darwin'),true)
+  assert.equal(isMacProtectedPath('/Users/alice/Desktop/proj','/Users/alice','darwin'),true)
+  assert.equal(isMacProtectedPath('/Users/alice/Downloads/work','/Users/alice','darwin'),true)
+  assert.equal(isMacProtectedPath('/Users/alice/Library/Application Support/NEXUS','/Users/alice','darwin'),false)
+  assert.equal(isMacProtectedPath('/Users/alice/Documents/NEXUS','/Users/alice','linux'),false)
+  assert.deepEqual(parseBootStageLine('WORKBENCH_BOOT_STAGE={"stage":"lock","elapsed_ms":12}'),{stage:'lock',elapsed_ms:12})
+  assert.equal(parseBootStageLine('ordinary stderr output'),null)
+
+  const envAsync=await backendEnvironmentAsync({},{browser:'/fixture/browser',node:process.execPath},'private-token')
+  const envSync=backendEnvironment({},{browser:'/fixture/browser',node:process.execPath},'private-token')
+  assert.equal(envAsync.WORKBENCH_NODE_REPL_NODE,envSync.WORKBENCH_NODE_REPL_NODE)
+  assert.equal(envAsync.WORKBENCH_NODE_REPL_NODE_SHA256,envSync.WORKBENCH_NODE_REPL_NODE_SHA256)
+
+  const temp=await fs.mkdtemp(path.join(os.tmpdir(),'workbench-desktop-tcc-'))
+  const docs=path.join(temp,'Documents','NEXUS')
+  const web=path.join(temp,'web'),browser=path.join(temp,'browser.js'),fakeBin=path.join(temp,'fake-backend.cjs')
+  await fs.mkdir(docs,{recursive:true});await fs.mkdir(web,{recursive:true})
+  await fs.writeFile(path.join(web,'index.html'),'<html></html>');await fs.writeFile(browser,'// fixture')
+  await fs.writeFile(fakeBin,`#!${process.execPath}\nconst http=require('node:http');\nif(process.argv.includes('--build-info')){process.exit(99)}\nprocess.stderr.write('WORKBENCH_BOOT_STAGE={"stage":"lock","elapsed_ms":5}\\n');\nsetTimeout(()=>{\n  process.stderr.write('WORKBENCH_BOOT_STAGE={"stage":"sqlite","elapsed_ms":350}\\n');\n  const srv=http.createServer((req,res)=>{res.setHeader('content-type','application/json');res.end(JSON.stringify({status:'ok',kernel:{app_server:true}}))});\n  srv.listen(0,'127.0.0.1',()=>{console.log('Codex 工作台：http://127.0.0.1:'+srv.address().port)});\n  process.stdin.resume();process.stdin.on('end',()=>{srv.close(()=>process.exit(0))});\n},350);\n`,{mode:0o755})
+  const host=new BackendHost({
+    binary:fakeBin,web,browser,data:docs,workspace:docs,node:process.execPath,
+    verifiedBuild:{app_server:true,desktop_host:true},
+    home:temp,platform:'darwin',startupTimeoutMs:200,tccNoticeMs:60,tccTimeoutMs:2500,
+  })
+  const notices=[],stages=[]
+  host.on('tcc-wait',msg=>notices.push(msg))
+  host.on('stage',s=>stages.push(s.stage))
+  try {
+    const health=await host.start()
+    assert.equal(health.kernel.app_server,true)
+    assert.equal(notices.length,1)
+    assert.match(notices[0],/macOS/)
+    assert.deepEqual(stages,['lock','sqlite'])
+    assert.equal(host.bootTimings.stages.lock,5)
+    assert.equal(host.bootTimings.stages.sqlite,350)
+  }finally{await host.stop();await fs.rm(temp,{recursive:true,force:true})}
 })

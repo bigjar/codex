@@ -164,11 +164,40 @@ export type {
 
 export type NodeState = 'idle' | 'running' | 'complete' | 'error'
 
-export type ModelInfo = {
-  variants?: {model:string;reasoning_effort?:string|null;context_tokens?:number|null;output_tokens?:number|null;supports_images?:boolean|null}[]
-  agent_model_selection?:boolean
+export type ModelVariantInfo = {
+  model: string
   reasoning_effort?: string | null
-  chat_output_tokens_field?: 'max_tokens'|'max_completion_tokens'
+  context_tokens?: number | null
+  output_tokens?: number | null
+  supports_images?: boolean | null
+  provider_id?: string | null
+  provider_name?: string | null
+}
+
+export type ModelProviderInfo = {
+  id: string
+  name: string
+  preset?: string | null
+  base_url: string
+  has_api_key: boolean
+  protocol: 'chat' | 'responses'
+  streaming: boolean
+  stream_usage: boolean
+  supports_images: boolean
+  reasoning_effort?: string | null
+  chat_output_tokens_field: 'max_tokens' | 'max_completion_tokens'
+  context_tokens: number
+  output_tokens: number
+  models: ModelVariantInfo[]
+}
+
+export type ModelInfo = {
+  variants?: ModelVariantInfo[]
+  providers?: ModelProviderInfo[]
+  default_provider_id?: string | null
+  agent_model_selection?: boolean
+  reasoning_effort?: string | null
+  chat_output_tokens_field?: 'max_tokens' | 'max_completion_tokens'
   supports_images?: boolean
   provider: string
   model: string

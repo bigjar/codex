@@ -352,7 +352,7 @@ mod tests {
             vec![],
             vec![a.clone(), office.clone()],
             vec![missing],
-            vec![a.clone(), overlap],
+            vec![a, overlap],
             vec![sub],
         ] {
             let mut p = progress();

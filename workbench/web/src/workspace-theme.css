@@ -187,6 +187,7 @@ button:focus-visible,summary:focus-visible {outline:2px solid #75a7ef;outline-of
 .conversation-activity[open] > summary .activity-chevron {transform:rotate(90deg);}
 .conversation-activity small {white-space:nowrap;font-size:11px;}
 .activity-failed {color:#e39c91;}
+.activity-denied {color:var(--muted);}
 .activity-operations {display:flex;flex-direction:column;gap:5px;margin-top:8px;padding:8px;border-left:1px solid var(--line);max-height:420px;overflow:auto;}
 .conversation-segment {position:relative;min-width:0;}
 .conversation-segment--answer:not(:first-child) {margin-top:8px;}
