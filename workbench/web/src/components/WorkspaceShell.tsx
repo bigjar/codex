@@ -161,7 +161,7 @@ export const WorkspaceShell=forwardRef<ShellHandle,Props>(function WorkspaceShel
       <div className={`shell-pane-content ${domain==='content'?'shell-content-deck':''} ${domain==='content'&&splitVisible?'shell-content-deck--split':''}`} id={`shell-content-${domain}`} role="tabpanel">
         {domain==='content'?contentSlots():<div className="shell-content-slot" ref={bottomSlot}/>}
         {provisioning&&!active&&!terminals.error?<div className="dev-empty">{!terminals.ready?'正在读取终端…':props.disabled?'模型运行期间暂停新建终端。':'点击加号新建终端。'}</div>:null}
-        {terminals.error?<div className="dev-error" role="alert">{terminals.error}{!terminals.loaded?<button onClick={terminals.retryList}>重试读取终端</button>:null}</div>:null}
+        {terminals.error?<div className="dev-error" role="alert">{terminals.error}{!terminals.loaded?<button onClick={terminals.retryList}>重试读取终端</button>:!props.disabled&&!props.terminalDisabled?<button onClick={newTerminal} disabled={terminals.busy}>重试新建终端</button>:null}</div>:null}
       </div>
     </section>
   }

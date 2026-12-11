@@ -48,8 +48,14 @@ test('active/waiting and failed PTC groups stay concise without counting envelop
  assert.equal(activitySummary(tools).text,'正在运行命令')
  assert.equal(activitySummary(tools.map(t=>({...t,status:'waiting'}))).text,'等待确认')
  const failed=activitySummary(tools.map(t=>({...t,status:'error'})))
- assert.equal(failed.failed,1);assert.equal(failed.text,'运行了命令')
+ assert.equal(failed.failed,1);assert.equal(failed.denied,0);assert.equal(failed.text,'运行了命令')
+ const denied=activitySummary(tools.map(t=>({...t,status:'denied'})))
+ assert.equal(denied.failed,1);assert.equal(denied.denied,1)
  assert.equal(activitySummary([{...tools[0],status:'error'},{...tools[1],status:'success'}]).failed,1)
+ const web=conversationSegments([{kind:'tool_call',call_id:'s1',tool:'web_search'},{kind:'tool_result',call_id:'s1',ok:true},{kind:'tool_call',call_id:'f1',tool:'web_fetch'},{kind:'tool_result',call_id:'f1',ok:false,error:'403'}],'',false)
+ const webSummary=activitySummary(web)
+ assert.equal(webSummary.text,'搜索了网页，查看了网页')
+ assert.equal(webSummary.failed,1);assert.equal(webSummary.denied,0)
 })
 test('chat/activity disclosure matches the replayed policy across final, cancellation and manual overrides',()=>{
  const base={hasFinalAssistantStarted:false,isTurnCancelled:false,hasRenderableAgentItems:true}

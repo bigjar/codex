@@ -78,6 +78,8 @@ async fn serve() -> Result<()> {
             "桌面凭据无效"
         );
     }
+    codex_workbench::enable_boot_stage_reporting();
+    codex_workbench::emit_boot_stage("lock");
     std::fs::create_dir_all(&data)?;
     let lock = std::fs::OpenOptions::new()
         .create(true)
@@ -98,6 +100,13 @@ async fn serve() -> Result<()> {
         return Ok(());
     }
     init_tracing();
+    tracing::info!(
+        sqlite_ms = app.boot_timings.sqlite_ms,
+        recovery_ms = app.boot_timings.recovery_ms,
+        subsystems_ms = app.boot_timings.subsystems_ms,
+        total_open_ms = app.boot_timings.total_open_ms,
+        "workbench boot timings"
+    );
     let desktop_mode = if let Some(token) = desktop_token {
         app.desktop_token
             .set(token)
@@ -121,6 +130,7 @@ async fn serve() -> Result<()> {
         std::sync::Arc::downgrade(&app),
     ));
     codex_workbench::computer_history::start_maintenance(&app)?;
+    codex_workbench::emit_boot_stage("listening");
     println!("Codex 工作台：http://{}", listener.local_addr()?);
     axum::serve(listener, codex_workbench::api::router(app.clone(), web))
         .with_graceful_shutdown(async move {

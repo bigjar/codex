@@ -13,6 +13,7 @@ import {KeyboardShortcutsSettings} from './KeyboardShortcutsSettings'
 import {ComposerPredictionSettings} from './ComposerPredictions'
 import {AppearanceSettings,LocalActivity} from './AppearanceSettings'
 import {ComputerHistory} from './ComputerHistory'
+import {ModelProvidersManager} from './ModelSettings'
 import type {DevScope} from '../lib/developer'
 import type {ModelInfo} from '../types'
 
@@ -178,7 +179,7 @@ function GeneralSettings() {
     {error || storageError ? <p className="settings-error" role="alert">{error || storageError}</p> : null}
   </>
 }
-export function SettingsPage({section,scope,onHistoryReferenced,onModelSettings,modelInfo,visible=true}: {section: SettingsSection;scope?:DevScope;onHistoryReferenced?:(scope:DevScope)=>void;onModelSettings?:()=>void;modelInfo?:ModelInfo;visible?:boolean}) {
+export function SettingsPage({section,scope,onHistoryReferenced,onModelSaved,running=false,visible=true}: {section: SettingsSection;scope?:DevScope;onHistoryReferenced?:(scope:DevScope)=>void;onModelSaved?:(model:ModelInfo)=>void;running?:boolean;visible?:boolean}) {
   const [visited,setVisited]=useState<SettingsSection[]>([section])
   useEffect(()=>{setVisited(previous=>previous.includes(section)?previous:[...previous,section])},[section])
   const content=(id:SettingsSection)=>{switch(id){
@@ -186,7 +187,7 @@ export function SettingsPage({section,scope,onHistoryReferenced,onModelSettings,
     case 'personalization':return <MemorySettings visible={visible&&section===id}/>
     case 'computer-history':return <ComputerHistory currentScope={scope} onReferenced={onHistoryReferenced}/>
     case 'appearance':return <AppearanceSettings/>
-    case 'models':return <section className="settings-section" aria-label="模型"><header className="settings-section-header"><h2>模型提供商</h2></header><p>{modelInfo?.configured?`${modelInfo.provider} · ${modelInfo.model}`:'配置你使用的模型服务。'}</p><p>聊天输入框直接选择已配置模型；接口、密钥和模型目录在这里管理。</p><button type="button" className="settings-button" onClick={onModelSettings}>配置模型提供商</button></section>
+    case 'models':return <section className="settings-section" aria-label="模型"><ModelProvidersManager mode="embedded" visible={visible&&section===id} running={running} onSaved={model=>onModelSaved?.(model)}/></section>
     case 'editors':return <ExternalEditorSettings/>
     case 'keyboard':return <KeyboardShortcutsSettings/>
     case 'media':return <MediaSettings/>
@@ -196,5 +197,5 @@ export function SettingsPage({section,scope,onHistoryReferenced,onModelSettings,
     case 'activity':return <LocalActivity visible={visible&&section===id}/>
     case 'updates':return <UpdateSettings/>
   }}
-  return <main className="nexus-settings-page"><div className="settings-page-content"><h1>{settingsSections.find(item=>item.id===section)?.label}</h1><div className="settings-sections">{visited.map(id=><div hidden={section!==id} key={id}>{content(id)}</div>)}</div></div></main>
+  return <main className="nexus-settings-page"><div className={`settings-page-content${section==='models'?' settings-page-content--wide':''}`}><h1>{settingsSections.find(item=>item.id===section)?.label}</h1><div className="settings-sections">{visited.map(id=><div hidden={section!==id} key={id}>{content(id)}</div>)}</div></div></main>
 }

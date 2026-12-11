@@ -6,7 +6,7 @@ const {createProtocol}=require('./protocol.cjs')
 const {APP_URL,parseArgs,readSettings,saveSettings,runtimePaths,externalUrl,trustedPage,parseDeepLink,trustedDownload}=require('./config.cjs')
 const {DesktopNotifications,notificationPreferences}=require('./notifications.cjs')
 const {DesktopUpdates,updateFeed}=require('./updates.cjs')
-const {readBuildIdentity}=require('./build-identity.cjs')
+const {readBuildIdentityAsync}=require('./build-identity.cjs')
 const {verifiedConnection,flushRemote}=require('./remote-windows.cjs')
 const {DesktopShortcuts,shortcutPreferences}=require('./shortcuts.cjs')
 const {McpDeviceGrants}=require('./mcp-device-grants.cjs')
@@ -120,12 +120,11 @@ const companion=new DesktopCompanion({BrowserWindow,screen,ipcMain,assets:path.j
 const shortcuts=new DesktopShortcuts(globalShortcut,dispatchCommand)
 const data=cli.data || settings.data || path.join(userData,'backend')
 const workspace=cli.workspace || settings.workspace || path.join(app.getPath('documents'),'NEXUS')
-if(!cli.workspace && !settings.workspace)fs.mkdirSync(workspace,{recursive:true})
 const paths=runtimePaths(app.getAppPath(),process.resourcesPath,app.isPackaged)
-const build=readBuildIdentity(path.dirname(paths.binary),path.join(process.resourcesPath,'app.asar'),app.isPackaged)
+let build=app.isPackaged?{verification:'pending'}:{verification:'development'}
 let configuredUpdateFeed,updateConfigurationError
 try{configuredUpdateFeed=updateFeed(process.env.WORKBENCH_UPDATE_FEED||settings.updateFeed)}catch(error){updateConfigurationError=error.message}
-const updates=new DesktopUpdates(autoUpdater,{available:app.isPackaged&&build.signing?.kind==='developer-id',feed:configuredUpdateFeed,onInstall:()=>{installUpdate=true;app.quit()}})
+const updates=new DesktopUpdates(autoUpdater,{available:false,feed:configuredUpdateFeed,onInstall:()=>{installUpdate=true;app.quit()}})
 if(updateConfigurationError)updates.state={phase:'error',message:updateConfigurationError}
 function publish(next) {state=next;if(window&&!window.isDestroyed())window.webContents.send('desktop:status',state)}
 function validateSender(event) {
@@ -160,13 +159,26 @@ async function boot() {
   if(quitting)return
   if(booting)return booting
   booting=(async()=>{
+    const bootStarted=Date.now()
     publish({state:'starting',message:'正在启动工作台…'})
     eventsStream.stop()
     await backend?.stop()
-    backend=new BackendHost({...paths,data,workspace,node:process.execPath,logFile:path.join(userData,'logs/backend.log')})
-    backend.on('offline',message=>{if(!quitting){publish({state:'offline',message});if(!booting&&window&&!window.isDestroyed())void navigate('app://workbench/desktop/startup.html').catch(()=>{})}})
     try {
-      if(app.isPackaged&&build.verification!=='verified')throw Error(`安装构建校验失败（${build.reason}），请重新安装已验证的完整安装包。`)
+      if(app.isPackaged&&build.verification!=='verified'){
+        publish({state:'starting',message:'正在校验安装包完整性…'})
+        const verifyStarted=Date.now()
+        build=await readBuildIdentityAsync(path.dirname(paths.binary),path.join(process.resourcesPath,'app.asar'),app.isPackaged)
+        updates.available=app.isPackaged&&build.signing?.kind==='developer-id'
+        if(build.verification!=='verified')throw Error(`安装构建校验失败（${build.reason}），请重新安装已验证的完整安装包。`)
+        console.info(`Desktop build verified in ${Date.now()-verifyStarted}ms`)
+      }
+      if(!cli.workspace && !settings.workspace)await fs.promises.mkdir(workspace,{recursive:true})
+      const verifiedBuild=build.verification==='verified'?build.compilation?.build:undefined
+      backend=new BackendHost({...paths,data,workspace,node:process.execPath,verifiedBuild,logFile:path.join(userData,'logs/backend.log')})
+      backend.on('offline',message=>{if(!quitting){publish({state:'offline',message});if(!booting&&window&&!window.isDestroyed())void navigate('app://workbench/desktop/startup.html').catch(()=>{})}})
+      backend.on('tcc-wait',message=>{if(!quitting&&state.state==='starting')publish({state:'starting',waitingPermission:true,message})})
+      backend.on('stage',({stage})=>{if(!quitting&&state.state==='starting'&&state.waitingPermission&&!['spawn','lock','data','workspace'].includes(stage))publish({state:'starting',message:'正在初始化工作台服务…'})})
+      publish({state:'starting',message:'正在启动本地引擎…'})
       await backend.start()
       settings={...settings,data,workspace};saveSettings(settingsFile,settings)
       if(!settings.initialized && !cli.thread) {
@@ -179,9 +191,10 @@ async function boot() {
       triggerAttentionPoll()
       if(!quitting&&window&&!window.isDestroyed())await navigate(APP_URL)
       settings.initialized=true;saveSettings(settingsFile,settings)
+      backend.appendLog(`[desktop-ready] totalMs=${Date.now()-bootStarted}\n`)
     } catch(error) {
       console.error('Desktop startup failed:',error.message)
-      await backend.stop()
+      await backend?.stop()
       publish({state:'offline',message:error.message})
       if(!quitting&&window&&!window.isDestroyed())await navigate('app://workbench/desktop/startup.html')
     }
@@ -255,7 +268,7 @@ else {
     ipcMain.handle('desktop:updates',(event,request)=>{validateSender(event);if(request?.action==='configure'){const feed=updateFeed(request.feed);settings={...settings,updateFeed:feed};saveSettings(settingsFile,settings);updates.feed=feed;return updates.info()}if(request?.action==='check')return updates.check();if(request?.action==='install')return updates.install();return updates.info()})
     ipcMain.handle('desktop:open-remote',(event,connection)=>{validateSender(event);return openRemoteWindow(connection)})
     ipcMain.handle('desktop:pick-directory',async(event,intent)=>{validateSender(event);return require('./data-access.cjs').pickDirectory(dialog,window,data,intent)})
-    ipcMain.handle('desktop:retry',event=>{validateSender(event);return boot()})
+    ipcMain.handle('desktop:retry',async event=>{validateSender(event);if(booting&&state.waitingPermission){await backend?.stop();await booting.catch(()=>{})}return boot()})
     const menu=[
       ...(process.platform==='darwin'?[{label:app.name,submenu:[{label:'关于 NEXUS 工作台',click:()=>dialog.showMessageBox(window,{message:'NEXUS · 星枢',detail:`桌面客户端 ${app.getVersion()}\nElectron ${process.versions.electron}\n内嵌 Codex Rust 内核\n构建校验：${build.verification}${build.buildId?`\n构建：${build.buildId}\n源码：${build.source.revision}${build.source.dirty?'（含未提交修改）':''}\n构建时间：${build.builtAt}`:''}${build.reference?`\n参考 Codex：${build.reference.version}`:''}`})},{type:'separator'},{role:'hide'},{role:'hideOthers'},{role:'unhide'},{type:'separator'},{role:'quit'}]}]:[]),
       {label:'文件',submenu:[{label:'打开项目…',accelerator:'CmdOrCtrl+O',click:()=>{showWindow();window?.webContents.send('desktop:open-project')}},{label:'快捷聊天',click:()=>dispatchCommand('quick-chat')},{label:'在新窗口打开聊天',click:()=>{void openChatWindow()}},{label:'显示工作台',click:showWindow},{label:'打开数据目录',click:()=>shell.openPath(data)},{type:'separator'},...(process.platform==='darwin'?[]:[{role:'quit'}])]},

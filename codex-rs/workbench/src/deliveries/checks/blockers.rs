@@ -62,9 +62,9 @@ pub(super) fn list(
     let superseded = strings(&delivery["verification"]["superseded_failures"]);
     let mut pending = BTreeMap::new();
     for key in strings(&progress["failures"]) {
-        if !covered.contains(key)
-            && !probes.contains(key)
-            && !(delivery["verification"]["covers_changes"] == true && superseded.contains(key))
+        if !(covered.contains(key)
+            || probes.contains(key)
+            || delivery["verification"]["covers_changes"] == true && superseded.contains(key))
         {
             pending.insert(key, false);
         }

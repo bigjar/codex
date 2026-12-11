@@ -14,6 +14,65 @@ use std::{
 use tokio::sync::Mutex as AsyncMutex;
 
 const OUTPUT_CAP: usize = 512_000;
+const TERMINAL_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum TerminalStartError {
+    ExitedEarly(Option<i32>),
+    TimedOut(std::time::Duration),
+}
+
+#[cfg(unix)]
+fn parse_atomic_pid(raw: &str) -> Option<u32> {
+    if !raw.ends_with('\n') {
+        return None;
+    }
+    raw.trim().parse::<u32>().ok().filter(|pid| *pid > 1)
+}
+
+#[cfg(unix)]
+async fn wait_for_terminal_pid(
+    pid_file: &std::path::Path,
+    session: &ProcessHandle,
+    timeout: std::time::Duration,
+) -> std::result::Result<u32, TerminalStartError> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut backoff = std::time::Duration::from_millis(5);
+    loop {
+        if let Ok(raw) = std::fs::read_to_string(pid_file)
+            && let Some(pid) = parse_atomic_pid(&raw)
+        {
+            return Ok(pid);
+        }
+        if session.has_exited() {
+            if let Ok(raw) = std::fs::read_to_string(pid_file)
+                && let Some(pid) = parse_atomic_pid(&raw)
+            {
+                return Ok(pid);
+            }
+            return Err(TerminalStartError::ExitedEarly(session.exit_code()));
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(TerminalStartError::TimedOut(timeout));
+        }
+        let sleep_for = backoff.min(deadline.saturating_duration_since(now));
+        tokio::time::sleep(sleep_for).await;
+        backoff = (backoff * 2).min(std::time::Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+async fn terminate_unregistered_session(session: &ProcessHandle) {
+    session.terminate();
+    for _ in 0..50 {
+        if session.has_exited() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
 #[derive(Default)]
 struct Output {
     seq: u64,
@@ -259,13 +318,16 @@ impl Terminals {
                 env.insert("SHELL".into(), shell.clone());
                 std::fs::create_dir_all(&self.metadata)?;
                 let id = crate::types::id("terminal");
+                let pid_tmp = self.metadata.join(format!("{id}.pid.tmp"));
                 let pid_file = self.metadata.join(format!("{id}.pid"));
                 let spawned = spawn_pty_process(
                     "/bin/sh",
                     &[
                         "-c".into(),
-                        "umask 077; printf '%s' \"$$\" > \"$1\"; exec \"$2\" -i".into(),
+                        "umask 077; printf '%s\\n' \"$$\" > \"$1\" && mv -f \"$1\" \"$2\"; exec \"$3\" -i"
+                            .into(),
                         "workbench-terminal".into(),
+                        pid_tmp.to_string_lossy().into_owned(),
                         pid_file.to_string_lossy().into_owned(),
                         shell,
                     ],
@@ -276,19 +338,29 @@ impl Terminals {
                     ChildFds::Attached(&[]),
                 )
                 .await?;
-                let mut pid = None;
-                for _ in 0..100 {
-                    pid = std::fs::read_to_string(&pid_file)
-                        .ok()
-                        .and_then(|value| value.parse::<u32>().ok())
-                        .filter(|pid| *pid > 1);
-                    if pid.is_some() || spawned.session.has_exited() {
-                        break;
+                let pid_result =
+                    wait_for_terminal_pid(&pid_file, &spawned.session, TERMINAL_START_TIMEOUT)
+                        .await;
+                let _ = std::fs::remove_file(&pid_tmp);
+                let _ = std::fs::remove_file(&pid_file);
+                let pid = match pid_result {
+                    Ok(pid) => pid,
+                    Err(TerminalStartError::ExitedEarly(Some(code))) => {
+                        terminate_unregistered_session(&spawned.session).await;
+                        anyhow::bail!("终端 Shell 启动后提前退出（退出码 {code}）");
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-                let _ = std::fs::remove_file(pid_file);
-                let pid = pid.ok_or_else(|| anyhow::anyhow!("终端 Shell 启动失败"))?;
+                    Err(TerminalStartError::ExitedEarly(None)) => {
+                        terminate_unregistered_session(&spawned.session).await;
+                        anyhow::bail!("终端 Shell 启动后提前退出");
+                    }
+                    Err(TerminalStartError::TimedOut(duration)) => {
+                        terminate_unregistered_session(&spawned.session).await;
+                        anyhow::bail!(
+                            "终端 Shell 启动超时（{}ms），请重试或检查 Shell 启动配置",
+                            duration.as_millis()
+                        );
+                    }
+                };
                 let terminal = Arc::new(Terminal {
                     id,
                     request: request.into(),
@@ -323,7 +395,11 @@ impl Terminals {
                 let result = terminal.public();
                 {
                     let mut sessions = self.sessions.lock().await;
-                    ensure!(!self.closed.load(Ordering::SeqCst), "工作台正在退出");
+                    if self.closed.load(Ordering::SeqCst) {
+                        drop(sessions);
+                        terminal.stop().await;
+                        anyhow::bail!("工作台正在退出");
+                    }
                     sessions.insert(terminal.id.clone(), terminal);
                 }
                 return Ok(result);
@@ -467,4 +543,107 @@ fn plain_terminal(bytes: &[u8]) -> String {
         }
     }
     String::from_utf8_lossy(&result).into_owned()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn parse_atomic_pid_requires_complete_newline_terminated_number() {
+        assert_eq!(parse_atomic_pid("12"), None);
+        assert_eq!(parse_atomic_pid(""), None);
+        assert_eq!(parse_atomic_pid("1\n"), None);
+        assert_eq!(parse_atomic_pid("0\n"), None);
+        assert_eq!(parse_atomic_pid("abc\n"), None);
+        assert_eq!(parse_atomic_pid("4242\n"), Some(4242));
+    }
+
+    #[tokio::test]
+    async fn wait_for_terminal_pid_succeeds_after_slow_startup_past_one_second() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pid_tmp = dir.path().join("slow.pid.tmp");
+        let pid_file = dir.path().join("slow.pid");
+        let spawned = spawn_pty_process(
+            "/bin/sh",
+            &[
+                "-c".into(),
+                "sleep 1.2; umask 077; printf '%s\\n' \"$$\" > \"$1\" && mv -f \"$1\" \"$2\"; sleep 10"
+                    .into(),
+                "slow-terminal-test".into(),
+                pid_tmp.to_string_lossy().into_owned(),
+                pid_file.to_string_lossy().into_owned(),
+            ],
+            dir.path(),
+            &HashMap::new(),
+            &None,
+            TerminalSize { rows: 24, cols: 80 },
+            ChildFds::Attached(&[]),
+        )
+        .await?;
+
+        let result =
+            wait_for_terminal_pid(&pid_file, &spawned.session, Duration::from_secs(4)).await;
+        terminate_unregistered_session(&spawned.session).await;
+        let _ = std::fs::remove_file(&pid_tmp);
+        let _ = std::fs::remove_file(&pid_file);
+
+        let pid = result.expect("slow shell >1s should still publish PID within 4s");
+        assert!(pid > 1);
+        assert!(spawned.session.has_exited());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wait_for_terminal_pid_timeout_and_cleanup_leaves_no_running_child() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pid_file = dir.path().join("missing.pid");
+        let spawned = spawn_pty_process(
+            "/bin/sh",
+            &["-c".into(), "sleep 30".into()],
+            dir.path(),
+            &HashMap::new(),
+            &None,
+            TerminalSize { rows: 24, cols: 80 },
+            ChildFds::Attached(&[]),
+        )
+        .await?;
+
+        let err = wait_for_terminal_pid(&pid_file, &spawned.session, Duration::from_millis(150))
+            .await
+            .expect_err("missing PID file must time out");
+        assert_eq!(
+            err,
+            TerminalStartError::TimedOut(Duration::from_millis(150))
+        );
+        terminate_unregistered_session(&spawned.session).await;
+        assert!(
+            spawned.session.has_exited(),
+            "failed terminal launch must terminate child process"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wait_for_terminal_pid_reports_early_exit_code() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pid_file = dir.path().join("early.pid");
+        let spawned = spawn_pty_process(
+            "/bin/sh",
+            &["-c".into(), "exit 42".into()],
+            dir.path(),
+            &HashMap::new(),
+            &None,
+            TerminalSize { rows: 24, cols: 80 },
+            ChildFds::Attached(&[]),
+        )
+        .await?;
+
+        let err = wait_for_terminal_pid(&pid_file, &spawned.session, Duration::from_secs(2))
+            .await
+            .expect_err("early exiting shell must fail fast");
+        assert_eq!(err, TerminalStartError::ExitedEarly(Some(42)));
+        Ok(())
+    }
 }

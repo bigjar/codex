@@ -3,6 +3,7 @@
 .workspace-surface--settings {display:flex;flex:1;min-width:0;min-height:0;padding:0;overflow:hidden;}
 .nexus-settings-page {flex:1;min-width:0;min-height:0;height:100%;overflow:auto;padding:20px;scrollbar-gutter:stable;color:var(--text);background:var(--bg);}
 .settings-page-content {width:100%;max-width:768px;margin:0 auto;}
+.settings-page-content--wide {max-width:980px;}
 .settings-page-content > h1 {margin:0 0 32px;font-size:28px;font-weight:500;line-height:1.2;}
 .settings-sections {display:flex;flex-direction:column;gap:40px;}
 .settings-section {display:flex;flex-direction:column;min-width:0;}

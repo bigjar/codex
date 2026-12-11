@@ -367,15 +367,17 @@ fn preparation_step(
             preparation_step(root, args, original, builders, launcher_unavailable)
         }
         _ => {
-            static PYTHON: LazyLock<regex::Regex> =
-                LazyLock::new(|| regex::Regex::new(r"^python(?:[23](?:\.[0-9]+)?)?$").unwrap());
-            static INSPECT: LazyLock<regex::Regex> = LazyLock::new(|| {
-                regex::Regex::new(r"^\s*(?:import [A-Za-z_][A-Za-z0-9_., ]*;\s*)?print\(\s*(?:[0-9+ ]+|[A-Za-z_][A-Za-z0-9_]*\.(?:__version__|version))\s*\)\s*$").unwrap()
+            static PYTHON: LazyLock<Option<regex::Regex>> =
+                LazyLock::new(|| regex::Regex::new(r"^python(?:[23](?:\.[0-9]+)?)?$").ok());
+            static INSPECT: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+                regex::Regex::new(r"^\s*(?:import [A-Za-z_][A-Za-z0-9_., ]*;\s*)?print\(\s*(?:[0-9+ ]+|[A-Za-z_][A-Za-z0-9_]*\.(?:__version__|version))\s*\)\s*$").ok()
             });
-            PYTHON.is_match(name)
+            PYTHON.as_ref().is_some_and(|re| re.is_match(name))
                 && match args {
                     [version] if matches!(version.as_str(), "--version" | "-V") => true,
-                    [flag, code] if flag == "-c" => INSPECT.is_match(code),
+                    [flag, code] if flag == "-c" => {
+                        INSPECT.as_ref().is_some_and(|re| re.is_match(code))
+                    }
                     [script] => launcher_unavailable && builders.contains_key(script.as_str()),
                     _ => false,
                 }

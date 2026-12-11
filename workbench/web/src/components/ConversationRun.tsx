@@ -14,7 +14,7 @@ import {preserveTimelineAnchor} from '../lib/timeline-anchor'
 
 const toolNames: Record<string,string> = {
   browser_navigate:'打开网页',browser_snapshot:'查看页面',browser_fill:'填写内容',browser_click:'点击页面',browser_scroll:'滚动页面',browser_press_key:'按下按键',browser_close:'关闭浏览器',
-  read_file:'读取文件',search_files:'搜索文件',list_files:'查看文件',run_command:'执行命令',run_check:'运行检查',apply_patch:'修改文件',write_file:'写入文件',web_search:'搜索网页',web_fetch:'读取网页',ptc:'执行工具流程',run_code:'执行工具流程',
+  read_file:'读取文件',search_files:'搜索文件',list_files:'查看文件',run_command:'执行命令',run_check:'运行检查',apply_patch:'修改文件',write_file:'写入文件',web_search:'搜索网页',web_fetch:'查看网页',ptc:'执行工具流程',run_code:'执行工具流程',
 }
 const statuses = {running:'执行中',waiting:'等待确认',success:'已完成',error:'失败',denied:'已拒绝',stopped:'已停止'}
 function toolIcon(tool:ToolSegment){
@@ -48,7 +48,7 @@ const ToolOperation = memo(function ToolOperation({segment}: {segment: ToolSegme
 const ToolActivity=memo(function ToolActivity({group}:{group:ActivityGroup}){
   const [expanded,setExpanded]=useState(false),summary=activitySummary(group.tools)
   return <details className="conversation-activity" data-activity-id={group.id} onToggle={event=>setExpanded(event.currentTarget.open)}>
-    <summary onClick={event=>preserveTimelineAnchor(event.currentTarget,event.nativeEvent)}><span className="activity-icon">{summary.active?<LoaderCircle size={16} className="operation-spinning"/>:<Workflow size={16}/>}</span><span className="activity-label">{summary.text}</span>{summary.failed?<small className="activity-failed">{summary.failed} 项失败或拒绝</small>:summary.stopped?<small>已停止</small>:null}<ChevronRight className="activity-chevron" size={13}/></summary>
+    <summary onClick={event=>preserveTimelineAnchor(event.currentTarget,event.nativeEvent)}><span className="activity-icon">{summary.active?<LoaderCircle size={16} className="operation-spinning"/>:<Workflow size={16}/>}</span><span className="activity-label">{summary.text}</span>{summary.denied?<small className="activity-denied">{summary.denied>1?`${summary.denied} 项已拒绝`:'已拒绝'}</small>:summary.stopped?<small>已停止</small>:null}<ChevronRight className="activity-chevron" size={13}/></summary>
     {expanded?<div className="activity-operations" aria-label="工具调用明细">{group.tools.map(segment=><ToolOperation key={segment.id} segment={segment}/>)}</div>:null}
   </details>
 })

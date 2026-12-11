@@ -24,9 +24,21 @@
   border-top:1px solid var(--line);
 }
 .artifact-viewer--focused>.artifact-content-fieldset>.spreadsheet-grid,
-.artifact-viewer--focused>.artifact-content-fieldset>.office-structure--slides{
+.artifact-viewer--focused>.artifact-content-fieldset>.office-structure{
   flex:1;
   min-height:150px;
+}
+.artifact-viewer--focused>.artifact-content-fieldset>.office-structure:not(.office-structure--slides){
+  display:flex;
+  flex-direction:column;
+  padding:0;
+  overflow:auto;
+}
+.artifact-viewer--focused>.artifact-content-fieldset>.office-structure:not(.office-structure--slides)>.office-page-container{
+  flex:1;
+  padding:16px 12px;
+  box-sizing:border-box;
+  background:var(--bg);
 }
 .artifact-html--workspace{
   display:flex;

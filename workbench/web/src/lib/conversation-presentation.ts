@@ -41,7 +41,8 @@ function category(tool:ToolSegment):[string,string,string]{
   if(['run_command','run_check'].includes(tool.tool))return ['commands','正在运行命令','运行了命令']
   if(['read_file','list_files','search_files'].includes(tool.tool))return ['files','正在读取文件','读取了文件']
   if(['apply_patch','write_file','delete_file'].includes(tool.tool))return ['edits','正在编辑文件','编辑了文件']
-  if(['web_search','web_fetch'].includes(tool.tool))return ['web','正在搜索网页','搜索了网页']
+  if(tool.tool==='web_search')return ['web_search','正在搜索网页','搜索了网页']
+  if(tool.tool==='web_fetch')return ['web_fetch','正在查看网页','查看了网页']
   if(tool.tool.startsWith('browser_'))return ['browser','正在使用浏览器','使用了浏览器']
   if(tool.tool.startsWith('computer_'))return ['computer','正在操作桌面','操作了桌面']
   if(tool.tool==='update_plan')return ['plan','正在更新计划','更新了计划']
@@ -56,8 +57,9 @@ export function activitySummary(tools:ToolSegment[]){
   for(const tool of visible){const [key,doing,done]=category(tool);states.set(key,[doing,done])}
   const failure=(tool:ToolSegment)=>tool.status==='error'||tool.status==='denied'
   const failed=visible.filter(failure).length||Number(tools.some(failure))
+  const denied=visible.filter(tool=>tool.status==='denied').length||Number(tools.some(tool=>tool.status==='denied'))
   const stopped=tools.some(tool=>tool.status==='stopped')
   const current=[...visible].reverse().find(tool=>tool.status==='waiting'||tool.status==='running')??visible.at(-1)
   const text=waiting?'等待确认':active&&current?category(current)[1]:[...states.values()].map(value=>value[1]).join('，')||'调用了工具'
-  return {text,failed,active,waiting,stopped}
+  return {text,failed,denied,active,waiting,stopped}
 }

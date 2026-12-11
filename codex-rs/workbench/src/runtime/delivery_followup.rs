@@ -44,7 +44,7 @@ pub(super) async fn feedback(ctx: &Arc<RunContext>) -> Option<String> {
             && !progress
                 .delivery_check
                 .as_ref()
-                .is_some_and(|v| v.is_empty()))
+                .is_some_and(std::collections::BTreeMap::is_empty))
     {
         return None;
     }
